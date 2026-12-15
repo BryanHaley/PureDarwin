@@ -144,6 +144,9 @@ static int pdvd_connect(void)
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+    // frames of several MB come back: room for a whole one rather than 8 KB at a time
+    int buf = 4 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         close(fd);
         return -1;
@@ -320,6 +323,10 @@ struct OpaqueVTDecompressionSession {
     Boolean invalidated;
     int64_t next_seq;
     vt_pending_frame_t pending[VT_PENDING_RING];
+    // the daemon's responses are read into this, kept between calls: a fresh allocation of a 1080p
+    // frame's size faults in every one of its pages
+    uint8_t *rx;
+    size_t rx_cap;
 };
 
 static CFTypeID sDecompressionSessionType;
@@ -344,6 +351,9 @@ static void vt_session_close_locked(struct OpaqueVTDecompressionSession *s)
     }
     s->backend = VT_BACKEND_NONE;
     s->invalidated = true;
+    free(s->rx);
+    s->rx = NULL;
+    s->rx_cap = 0;
 }
 
 static void vt_session_finalize(CFTypeRef cf)
@@ -612,13 +622,16 @@ static OSStatus read_and_deliver_frames(struct OpaqueVTDecompressionSession *s,
 
     uint8_t *payload = NULL;
     if (resp.payload_len > 0) {
-        payload = malloc(resp.payload_len);
-        if (payload == NULL)
-            return kVTAllocationFailedErr;
-        if (pdvd_read_full(s->fd, payload, resp.payload_len) < 0) {
-            free(payload);
-            return kVTVideoDecoderMalfunctionErr;
+        if (resp.payload_len > s->rx_cap) {
+            uint8_t *grown = realloc(s->rx, resp.payload_len);
+            if (grown == NULL)
+                return kVTAllocationFailedErr;
+            s->rx = grown;
+            s->rx_cap = resp.payload_len;
         }
+        payload = s->rx;
+        if (pdvd_read_full(s->fd, payload, resp.payload_len) < 0)
+            return kVTVideoDecoderMalfunctionErr;
     }
 
     OSStatus ret = (resp.status == 0) ? noErr : kVTVideoDecoderMalfunctionErr;
@@ -657,7 +670,6 @@ static OSStatus read_and_deliver_frames(struct OpaqueVTDecompressionSession *s,
             CVPixelBufferRelease(pb);
     }
 
-    free(payload);
     return ret;
 }
 
