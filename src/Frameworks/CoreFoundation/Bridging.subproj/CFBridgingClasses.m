@@ -75,8 +75,45 @@
     return CFBooleanGetValue((CFBooleanRef)self) ? YES : NO;
 }
 
+// "c", as Apple's: Swift's NSNumber bridging asks for it before reading the value
+- (const char *)objCType {
+    return "c";
+}
+
 - (char)charValue {
     return (char)[self boolValue];
+}
+
+- (unsigned char)unsignedCharValue {
+    return (unsigned char)[self boolValue];
+}
+
+- (short)shortValue {
+    return (short)[self boolValue];
+}
+
+- (unsigned short)unsignedShortValue {
+    return (unsigned short)[self boolValue];
+}
+
+- (long)longValue {
+    return (long)[self boolValue];
+}
+
+- (unsigned long)unsignedLongValue {
+    return (unsigned long)[self boolValue];
+}
+
+- (long long)longLongValue {
+    return (long long)[self boolValue];
+}
+
+- (unsigned long long)unsignedLongLongValue {
+    return (unsigned long long)[self boolValue];
+}
+
+- (NSUInteger)unsignedIntegerValue {
+    return (NSUInteger)[self boolValue];
 }
 
 - (int)intValue {

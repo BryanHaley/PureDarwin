@@ -5389,6 +5389,7 @@ CONST_STRING_DECL(kCFURLIsExcludedFromBackupKey, "NSURLIsExcludedFromBackupKey")
 CONST_STRING_DECL(kCFURLTagNamesKey, "NSURLTagNamesKey");
 CONST_STRING_DECL(kCFURLPathKey, "NSURLPathKey");
 CONST_STRING_DECL(kCFURLCanonicalPathKey, "NSURLCanonicalPathKey");
+CONST_STRING_DECL(NSURLCanonicalPathKey, "NSURLCanonicalPathKey");
 CONST_STRING_DECL(kCFURLIsMountTriggerKey, "NSURLIsMountTriggerKey");
 CONST_STRING_DECL(kCFURLGenerationIdentifierKey, "NSURLGenerationIdentifierKey");
 CONST_STRING_DECL(kCFURLDocumentIdentifierKey, "NSURLDocumentIdentifierKey");
@@ -5541,6 +5542,7 @@ CONST_STRING_DECL(kCFURLIsExcludedFromBackupKey, "NSURLIsExcludedFromBackupKey")
 CONST_STRING_DECL(kCFURLTagNamesKey, "NSURLTagNamesKey");
 CONST_STRING_DECL(kCFURLPathKey, "NSURLPathKey");
 CONST_STRING_DECL(kCFURLCanonicalPathKey, "NSURLCanonicalPathKey");
+CONST_STRING_DECL(NSURLCanonicalPathKey, "NSURLCanonicalPathKey");
 CONST_STRING_DECL(kCFURLIsMountTriggerKey, "NSURLIsMountTriggerKey");
 CONST_STRING_DECL(kCFURLGenerationIdentifierKey, "NSURLGenerationIdentifierKey");
 CONST_STRING_DECL(kCFURLDocumentIdentifierKey, "NSURLDocumentIdentifierKey");
