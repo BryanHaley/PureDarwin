@@ -1350,8 +1350,9 @@ let
       # the tree pdlinux runs on: a copy without the files only a build needs (headers, static and libtool archives,
       # pkg-config, cmake, *-config scripts), with the store paths left in the rest blanked, as the guest never opens
       # them and they would hold the build tools in the closure. cli drops the GUI stack too
-      pdlinuxRuntimeTree = { name, cli ? false }: pkgs.runCommand name { nativeBuildInputs = [ pkgs.removeReferencesTo ]; } (''
-        cp -a ${systemTreeUserland} $out
+      pdlinuxRuntimeTree = { name, cli ? false, tree ? systemTreeUserland, sudo ? pd.sudo }:
+        pkgs.runCommand name { nativeBuildInputs = [ pkgs.removeReferencesTo ]; } (''
+        cp -a ${tree} $out
         chmod -R u+w $out
         cd $out
         rm -rf usr/include include lib/pkgconfig usr/lib/pkgconfig share/pkgconfig usr/share/pkgconfig lib/cmake usr/lib/cmake \
@@ -1365,7 +1366,7 @@ let
         }
         # sudo, for a single-user runtime without passwords: root, the admin group and the default user run anything as
         # anyone. The store keeps no setuid bit, so pdlinux reads the programs that run as root from /etc/pdlinux-setuid
-        cp -a ${pd.sudo}/usr/. usr/
+        cp -a ${sudo}/usr/. usr/
         chmod -R u+w usr
         grep -q "^admin:" etc/group || echo 'admin:*:80:user' >> etc/group
         mkdir -p etc/sudoers.d
@@ -1397,10 +1398,11 @@ let
       '');
       pdlinuxTreeFull = pdlinuxRuntimeTree { name = "pdlinux-system-tree"; };
       pdlinuxTreeCli = pdlinuxRuntimeTree { name = "pdlinux-system-tree-cli"; cli = true; };
+      pdlinuxTreeBase = pdlinuxBaseTree "pdlinux-system-tree-base" pdlinuxTreeCli;
       # the command-line programs on libSystem alone: the cli tree without frameworks, fonts, icu and the desktop's
       # data, then every Mach-O file that loads a library that is gone, until none is left
-      pdlinuxTreeBase = pkgs.runCommand "pdlinux-system-tree-base" { nativeBuildInputs = [ pkgs.llvmPackages.llvm pkgs.python3 ]; } ''
-        cp -a ${pdlinuxTreeCli} $out
+      pdlinuxBaseTree = name: cliTree: pkgs.runCommand name { nativeBuildInputs = [ pkgs.llvmPackages.llvm pkgs.python3 ]; } ''
+        cp -a ${cliTree} $out
         chmod -R u+w $out
         cd $out
         rm -rf System/Library/Frameworks System/Library/PrivateFrameworks System/Library/Fonts Library/Fonts usr/lib/libicu* \
@@ -1456,6 +1458,15 @@ let
         find $out -depth -type d -empty -delete
         mkdir -p $out
       '';
+      # the full, cli and base trees as tiers that only add files, for images whose layers build on one another
+      pdlinuxTiers = suffix: full: cli: base: {
+        inherit base;
+        cli = pdlinuxTreeExtra "pdlinux-tree-cli-extra${suffix}" cli base;
+        gui = pdlinuxTreeExtra "pdlinux-tree-gui-extra${suffix}" full cli;
+      };
+      pdlinuxTreeFullArm64 = pdlinuxRuntimeTree { name = "pdlinux-system-tree-full-arm64"; tree = arm64DesktopTree; sudo = sudoArm64Build; };
+      pdlinuxTreeCliArm64 = pdlinuxRuntimeTree { name = "pdlinux-system-tree-cli-arm64"; cli = true; tree = arm64DesktopTree; sudo = sudoArm64Build; };
+      pdlinuxTreeBaseArm64 = pdlinuxBaseTree "pdlinux-system-tree-base-arm64" pdlinuxTreeCliArm64;
       # payloads the pdlinux desktop does not use: wine and its helpers, dxvk, and the in-guest development tools
       # (clang stays, mslc compiles Metal shaders through it)
       pdlinuxDroppedPackages = [ "wine" "winetricks" "cabextract" "dxvk" "kc-tools-guest" "dsymutil" "migcomDarwin" "cctools" "python" "nano" "pd-selftest" "nsalert-test" ];
@@ -2804,11 +2815,8 @@ EOF
       pdlinux-system-tree-cli = pdlinuxTreeCli;
       pdlinux-system-tree-base = pdlinuxTreeBase;
       # the trees above as tiers that only add files, for images whose layers build on one another
-      pdlinux-tree-tiers = {
-        base = pdlinuxTreeBase;
-        cli = pdlinuxTreeExtra "pdlinux-tree-cli-extra" pdlinuxTreeCli pdlinuxTreeBase;
-        gui = pdlinuxTreeExtra "pdlinux-tree-gui-extra" pdlinuxTreeFull pdlinuxTreeCli;
-      };
+      pdlinux-tree-tiers = pdlinuxTiers "" pdlinuxTreeFull pdlinuxTreeCli pdlinuxTreeBase;
+      pdlinux-tree-tiers-arm64 = pdlinuxTiers "-arm64" pdlinuxTreeFullArm64 pdlinuxTreeCliArm64 pdlinuxTreeBaseArm64;
       pdlinux-system-tree-arm64 = arm64DesktopTree;
       vm-ia32-runner = runVmIa32;
       kvm-ia32-runner = runKvmIa32;
