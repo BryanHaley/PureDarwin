@@ -4085,6 +4085,9 @@ void Options::parse(int argc, const char* argv[])
 			else if ( strcmp(arg, "-no_warn_inits") == 0 ) {
 				fInitializersTreatment = Options::kSuppress;
 			}
+			// newer ld64 warns about libraries linked twice, this one never does
+			else if ( strcmp(arg, "-no_warn_duplicate_libraries") == 0 ) {
+			}
 			else if ( strcmp(arg, "-threaded_starts_section") == 0 ) {
 				fMakeThreadedStartsSection = true;
 			}
