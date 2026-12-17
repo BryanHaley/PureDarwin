@@ -2709,14 +2709,14 @@ in
                 install -Dm755 ${../../src/Userspace/argon-session/pd-user-session} \
                   $out/usr/libexec/pd-user-session
               '';
-  cctools = self.mkPureDarwin {
+  cctools = (self.mkPureDarwin ({
               pname = "puredarwin-cctools";
               src = self.cctoolsSource;
               buildTargets = [
                 "lipo_selfhost" "size_selfhost" "strings_selfhost" "checksyms_selfhost"
                 "iig_selfhost" "ld64_selfhost"
                 "ar_selfhost" "nm_selfhost" "libtool_selfhost" "ranlib_selfhost"
-                "otool_selfhost"
+              ] ++ lib.optional (!(lib.hasPrefix "arm64" (self.targetTriple or ""))) "otool_selfhost" ++ [
                 "redo_prebinding_selfhost"
                 "seg_hack_selfhost" "install_name_tool_selfhost"
                 "indr_selfhost" "strip_selfhost" "segedit_selfhost" "pagestuff_selfhost"
@@ -2739,7 +2739,15 @@ in
                 "-DPUREDARWIN_SELFHOST_LIBCXX_DIR=${self.libcxxDylib}/usr/lib"
                 "-DPUREDARWIN_SELFHOST_LIBCXXABI_DIR=${self.libcxxabiDylib}/usr/lib"
               ];
-            };
+            } // lib.optionalAttrs (lib.hasPrefix "arm64" (self.targetTriple or "")) {
+              puredarwinArch = "arm64";
+              arm64CrossToolchain = self.darwinCrossToolchain;
+            })).overrideAttrs (old: lib.optionalAttrs (lib.hasPrefix "arm64" (self.targetTriple or "")) {
+              # otool's selfhost build still uses x86's thread state headers, so arm64 has no otool for now
+              postPatch = (old.postPatch or "") + ''
+                sed -i 's/COMPONENT BaseSystem)$/COMPONENT BaseSystem OPTIONAL)/' tools/cctools/otool-selfhost/CMakeLists.txt
+              '';
+            });
   diskArbitration = (self.mkPureDarwin {
                 pname = "puredarwin-diskarbitration";
                 src = self.diskArbitrationSource;
