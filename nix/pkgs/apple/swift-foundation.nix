@@ -155,6 +155,8 @@ stdenv.mkDerivation {
     echo 'target_compile_options(FoundationEssentials PRIVATE "SHELL:-Xfrontend -module-abi-name -Xfrontend Foundation")' >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
     # and resilient, as Apple's is: the classes and protocols of apps built for macOS are called through dispatch thunks
     echo 'target_compile_options(FoundationEssentials PRIVATE -enable-library-evolution)' >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
+    # with a module interface, for compilers other than the one that built it (swift.org's macOS swiftc)
+    echo "target_compile_options(FoundationEssentials PRIVATE -swift-version 5 -emit-module-interface-path $W/sf/swift/FoundationEssentials.swiftinterface -no-verify-emitted-module-interface)" >> $W/sfsrc/Sources/FoundationEssentials/CMakeLists.txt
     # libtool for the static archives swiftc makes
     mkdir -p $W/bin
     cat > $W/bin/libtool <<'LT'
