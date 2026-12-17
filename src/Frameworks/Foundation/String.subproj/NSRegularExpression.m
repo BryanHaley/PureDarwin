@@ -45,7 +45,10 @@
     _pattern = [pattern copy];
     _options = options;
 
-    regex_t *compiled = calloc(1, sizeof(regex_t));
+    const char *raw = [pattern UTF8String];
+    size_t rawlen = raw ? strlen(raw) : 0;
+    // POSIX ERE has no non-capturing groups: after the regex_t, for each ERE group, whether the pattern's group captures
+    regex_t *compiled = calloc(1, sizeof(regex_t) + rawlen + 1);
 
     if (compiled == NULL) {
         [self release];
@@ -61,15 +64,20 @@
         flags |= REG_NEWLINE;
     }
 
-    const char *raw = [pattern UTF8String];
-    size_t rawlen = raw ? strlen(raw) : 0;
     char *ere = malloc(rawlen * 12 + 16);
     size_t out = 0;
     int in_class = 0;
+    unsigned char *capturing = (unsigned char *)(compiled + 1);
+    size_t ngroups = 0;
     if (ere != NULL) {
+        int extended = (options & NSRegularExpressionAllowCommentsAndWhitespace) != 0;
         for (size_t i = 0; i < rawlen; i++) {
             char c = raw[i];
-            if (c == '[' && !in_class) {
+            if (extended && !in_class && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v')) {
+                continue;
+            } else if (extended && !in_class && c == '#') {
+                while (i + 1 < rawlen && raw[i + 1] != '\n') i++;
+            } else if (c == '[' && !in_class) {
                 in_class = 1;
                 ere[out++] = c;
             } else if (c == ']' && in_class) {
@@ -104,6 +112,7 @@
             } else if (!in_class && c == '(' && i + 1 < rawlen && raw[i + 1] == '?') {
                 if (i + 2 < rawlen && raw[i + 2] == ':') {
                     ere[out++] = '(';
+                    ngroups++;
                     i += 2;
                 } else if (i + 2 < rawlen && (raw[i + 2] == 'i' || raw[i + 2] == 'm' || raw[i + 2] == 's' || raw[i + 2] == 'x')) {
                     size_t j = i + 2;
@@ -116,6 +125,7 @@
                         i = j;
                     } else if (j < rawlen && raw[j] == ':') {
                         ere[out++] = '(';
+                        ngroups++;
                         i = j;
                     } else {
                         ere[out++] = c;
@@ -123,6 +133,10 @@
                 } else {
                     ere[out++] = c;
                 }
+            } else if (!in_class && c == '(') {
+                capturing[ngroups] = 1;
+                ngroups++;
+                ere[out++] = c;
             } else if (!in_class && c == '?' && out > 0 && (ere[out - 1] == '*' || ere[out - 1] == '+' || ere[out - 1] == '?')) {
                 // strip lazy quantifier suffix for POSIX ERE
             } else {
@@ -161,8 +175,18 @@
 - (NSString *)pattern { return _pattern; }
 - (NSRegularExpressionOptions)options { return _options; }
 
+// whether ERE group g (from 1) is one of the pattern's capture groups
+static BOOL _isCapture(NSRegularExpression *re, size_t g) {
+    return ((unsigned char *)((regex_t *)re->_compiled + 1))[g - 1];
+}
+
 - (NSUInteger)numberOfCaptureGroups {
-    return (_compiled != NULL) ? (NSUInteger)((regex_t *)_compiled)->re_nsub : 0;
+    if (_compiled == NULL) return 0;
+    NSUInteger n = 0;
+    for (size_t g = 1; g <= ((regex_t *)_compiled)->re_nsub; g++) {
+        if (_isCapture(self, g)) n++;
+    }
+    return n;
 }
 
 /* Converts a byte offset in the UTF-8 form back to a UTF-16 index. */
@@ -212,6 +236,7 @@ static NSUInteger _utf16IndexForByteOffset(const char *utf8, size_t offset) {
         for (size_t g = 0; g < groups; g++) {
             NSRange groupRange;
 
+            if (g > 0 && !_isCapture(self, g)) continue;
             if (found[g].rm_so < 0) {
                 groupRange = NSMakeRange(NSNotFound, 0);
             } else {
