@@ -2818,6 +2818,9 @@ EOF
       pdlinux-tree-tiers = pdlinuxTiers "" pdlinuxTreeFull pdlinuxTreeCli pdlinuxTreeBase;
       pdlinux-tree-tiers-arm64 = pdlinuxTiers "-arm64" pdlinuxTreeFullArm64 pdlinuxTreeCliArm64 pdlinuxTreeBaseArm64;
       pdlinux-system-tree-arm64 = arm64DesktopTree;
+      # the trees above before the runtime cut, headers and build files included, for development images
+      pdlinux-system-tree-dev = systemTreeUserland;
+      pdlinux-system-tree-dev-arm64 = arm64DesktopTree;
       vm-ia32-runner = runVmIa32;
       kvm-ia32-runner = runKvmIa32;
       vm-legacy-runner = runVmLegacy;
