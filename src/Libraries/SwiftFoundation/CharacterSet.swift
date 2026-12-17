@@ -128,6 +128,13 @@ extension CharacterSet {
 	}
 }
 
+extension CharacterSet: SetAlgebra {
+	public typealias Element = Unicode.Scalar
+
+	public func symmetricDifference(_ other: CharacterSet) -> CharacterSet { union(other).subtracting(intersection(other)) }
+	public mutating func formSymmetricDifference(_ other: CharacterSet) { self = symmetricDifference(other) }
+}
+
 // an NSCharacterSet that asks the Swift set
 final class _PDSwiftCharacterSet: NSCharacterSet {
 	var set = CharacterSet()

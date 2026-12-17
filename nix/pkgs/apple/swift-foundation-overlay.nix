@@ -75,7 +75,7 @@ stdenv.mkDerivation {
     # the 5.4.3 files that stand on PD's Foundation, patched, with ours beside them
     FO=$W/foundation
     mkdir -p $FO
-    for f in Foundation ReferenceConvertible Boxing NSArray NSFastEnumeration String; do cp $O54/Darwin/Foundation/$f.swift $FO/; done
+    for f in Foundation ReferenceConvertible Boxing NSArray NSFastEnumeration String DispatchData+DataProtocol; do cp $O54/Darwin/Foundation/$f.swift $FO/; done
     # RunLoop and Date as schedulers, the notification, timer and data task publishers. PD has no NSOperationQueue
     # or Swift KVO yet, so their parts wait
     for f in Schedulers+Date Schedulers+RunLoop Publishers+Locking Publishers+NotificationCenter Publishers+Timer Publishers+URLSession; do
