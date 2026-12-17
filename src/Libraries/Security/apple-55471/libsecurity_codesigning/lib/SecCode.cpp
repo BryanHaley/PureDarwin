@@ -247,6 +247,9 @@ const CFStringRef kSecCodeInfoTime =			CFSTR("signing-time");
 const CFStringRef kSecCodeInfoTimestamp =		CFSTR("signing-timestamp");
 const CFStringRef kSecCodeInfoTrust =			CFSTR("trust");
 const CFStringRef kSecCodeInfoUnique =			CFSTR("unique");
+// newer keys than this source, with the values Apple uses
+extern "C" const CFStringRef kSecCodeInfoCdHashes = CFSTR("cdhashes");
+extern "C" const CFStringRef kSecCodeInfoRuntimeVersion = CFSTR("runtime-version");
 
 const CFStringRef kSecCodeInfoCodeDirectory =	CFSTR("CodeDirectory");
 const CFStringRef kSecCodeInfoCodeOffset =		CFSTR("CodeOffset");
