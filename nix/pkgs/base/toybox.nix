@@ -20,6 +20,39 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [ gnumake ];
 
+  # id shows a user or group with no entry as its number, as BSD id does: docker run --user 1000 has none
+  postPatch = ''
+    cat > id-lookup.c <<'EOF'
+static struct passwd *id_pw(uid_t u)
+{
+  static struct passwd p;
+  static char n[16];
+  struct passwd *r = getpwuid(u);
+
+  if (r) return r;
+  sprintf(n, "%u", (unsigned)u);
+  p.pw_name = n;
+  p.pw_uid = u;
+  return &p;
+}
+
+static struct group *id_gr(gid_t g)
+{
+  static struct group r;
+  static char n[16];
+  struct group *f = getgrgid(g);
+
+  if (f) return f;
+  sprintf(n, "%u", (unsigned)g);
+  r.gr_name = n;
+  r.gr_gid = g;
+  return &r;
+}
+EOF
+    sed -i '/#include "toys.h"/r id-lookup.c' toys/posix/id.c
+    sed -i 's/xgetpwuid(/id_pw(/g; s/xgetgrgid(/id_gr(/g' toys/posix/id.c
+  '';
+
   configurePhase = ''
     runHook preConfigure
 
