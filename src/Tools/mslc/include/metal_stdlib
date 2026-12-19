@@ -624,19 +624,60 @@ inline void simdgroup_barrier(mem_flags f) {
 
 __attribute__((nothrow)) void discard_fragment() __asm__("air.discard_fragment");
 
-// simdgroup reductions and votes
-#define PD_SIMD_RED(n)                                                                                              \
-  __attribute__((convergent, nothrow)) uint n(uint) __asm__("air." #n ".u.i32");                                    \
-  __attribute__((convergent, nothrow)) int n(int) __asm__("air." #n ".s.i32");                                      \
-  __attribute__((convergent, nothrow)) float n(float) __asm__("air." #n ".f32");
-PD_SIMD_RED(simd_sum)
-PD_SIMD_RED(simd_product)
-PD_SIMD_RED(simd_min)
-PD_SIMD_RED(simd_max)
-PD_SIMD_RED(simd_broadcast_first)
+// simdgroup and quadgroup functions on 32-bit types. The translators read only the name and, for signedness, ".s."
+#define PD_LANE1(n, T, s) __attribute__((convergent, nothrow)) T n(T) __asm__("air." #n s);
+#define PD_LANE2(n, T, s) __attribute__((convergent, nothrow)) T n(T, uint) __asm__("air." #n s);
+#define PD_LANE_INT(M, n)                                                                                           \
+  M(n, int, ".s.i32") M(n, int2, ".s.v2i32") M(n, int3, ".s.v3i32") M(n, int4, ".s.v4i32")                          \
+  M(n, uint, ".u.i32") M(n, uint2, ".u.v2i32") M(n, uint3, ".u.v3i32") M(n, uint4, ".u.v4i32")
+#define PD_LANE_NUM(M, n)                                                                                           \
+  PD_LANE_INT(M, n) M(n, float, ".f32") M(n, float2, ".v2f32") M(n, float3, ".v3f32") M(n, float4, ".v4f32")
+#define PD_LANE_ALL(M, n) PD_LANE_NUM(M, n) M(n, bool, ".i1")
+PD_LANE_NUM(PD_LANE1, simd_sum)
+PD_LANE_NUM(PD_LANE1, simd_product)
+PD_LANE_NUM(PD_LANE1, simd_min)
+PD_LANE_NUM(PD_LANE1, simd_max)
+PD_LANE_NUM(PD_LANE1, simd_prefix_exclusive_sum)
+PD_LANE_NUM(PD_LANE1, simd_prefix_inclusive_sum)
+PD_LANE_NUM(PD_LANE1, simd_prefix_exclusive_product)
+PD_LANE_NUM(PD_LANE1, simd_prefix_inclusive_product)
+PD_LANE_INT(PD_LANE1, simd_and)
+PD_LANE_INT(PD_LANE1, simd_or)
+PD_LANE_INT(PD_LANE1, simd_xor)
+PD_LANE_ALL(PD_LANE1, simd_broadcast_first)
+PD_LANE_ALL(PD_LANE2, simd_broadcast)
+PD_LANE_ALL(PD_LANE2, simd_shuffle)
+PD_LANE_ALL(PD_LANE2, simd_shuffle_xor)
+PD_LANE_ALL(PD_LANE2, simd_shuffle_up)
+PD_LANE_ALL(PD_LANE2, simd_shuffle_down)
+PD_LANE_ALL(PD_LANE2, quad_broadcast)
+PD_LANE_ALL(PD_LANE2, quad_shuffle)
+PD_LANE_ALL(PD_LANE2, quad_shuffle_xor)
+PD_LANE_ALL(PD_LANE2, quad_shuffle_up)
+PD_LANE_ALL(PD_LANE2, quad_shuffle_down)
 __attribute__((convergent, nothrow)) bool simd_is_first() __asm__("air.simd_is_first");
 __attribute__((convergent, nothrow)) bool simd_all(bool) __asm__("air.simd_all");
 __attribute__((convergent, nothrow)) bool simd_any(bool) __asm__("air.simd_any");
+inline bool simd_is_helper_thread() {
+  return false;
+}
+
+// a simdgroup is 32 lanes here, so a vote is its low 32 bits; a lane's index is the count of lanes before it
+struct simd_vote {
+  typedef uint64_t vote_t;
+  vote_t v;
+  explicit constexpr simd_vote(vote_t x = 0) : v(x) {}
+  explicit constexpr operator vote_t() const { return v; }
+  constexpr bool all() const { return v == 0xffffffffu; }
+  constexpr bool any() const { return v != 0; }
+};
+inline simd_vote simd_ballot(bool p) {
+  uint lane = simd_prefix_exclusive_sum(1u);
+  return simd_vote(simd_or(p ? 1u << lane : 0u));
+}
+inline simd_vote simd_active_threads_mask() {
+  return simd_ballot(true);
+}
 
 // atomics: air.atomic.<global|local>.<op>.<s|u>.i32(ptr, value, order, scope, volatile)
 enum memory_order { memory_order_relaxed = 0 };
