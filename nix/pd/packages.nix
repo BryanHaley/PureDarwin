@@ -1385,6 +1385,9 @@ in
     vulkanHeaders = pkgs.vulkan-headers;
   };
   minibrowser-app = callPackage ../pkgs/apps/minibrowser-app.nix { };
+  metalfx = callPackage ../pkgs/gpu/metalfx.nix {
+    src = ../../src/Frameworks/MetalFX;
+  };
   mps = callPackage ../pkgs/gpu/mps.nix {
     src = ../../src/Frameworks/MetalPerformanceShaders;
   };
