@@ -1,0 +1,39 @@
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -462,21 +462,21 @@
+ 
+ - (BOOL)supportsFamily: (MTLGPUFamily)gpuFamily
+ {
+-	// Apple1-4: framebuffer fetch and tile shading, which PureDarwin's executor emulates
+-	switch (gpuFamily) {
+-		case MTLGPUFamilyApple1:
+-		case MTLGPUFamilyApple2:
+-		case MTLGPUFamilyApple3:
+-		case MTLGPUFamilyApple4:
+-		case MTLGPUFamilyMac1:
+-		case MTLGPUFamilyMac2:
+-		case MTLGPUFamilyCommon1:
+-		case MTLGPUFamilyCommon2:
+-		case MTLGPUFamilyCommon3:
+-			return YES;
+-		default:
+-			return NO;
+-	}
++	// the families of an M1 by default. PD_METAL_GPU_FAMILIES picks others, as "Apple4,Mac2"
++	static char on[6000];
++	static dispatch_once_t once;
++	dispatch_once(&once, ^{
++		const char* list = getenv("PD_METAL_GPU_FAMILIES");
++		char buf[512];
++		snprintf(buf, sizeof(buf), "%s", list ? list : "Apple1,Apple2,Apple3,Apple4,Apple5,Apple6,Apple7,Mac1,Mac2,Common1,Common2,Common3,Metal3");
++		for (char* t = strtok(buf, ", "); t; t = strtok(NULL, ", ")) {
++			int n = 0, base = !strncmp(t, "Apple", 5) ? 1000 : !strncmp(t, "Mac", 3) ? 2000 : !strncmp(t, "Common", 6) ? 3000
++			                 : !strncmp(t, "Metal", 5) ? 4998 : 0;
++			if (base && sscanf(t + strcspn(t, "0123456789"), "%d", &n) == 1 && base + n > 0 && base + n < (int)sizeof(on))
++				on[base + n] = 1;
++		}
++	});
++	return gpuFamily > 0 && gpuFamily < (MTLGPUFamily)sizeof(on) && on[gpuFamily];
+ }
+ 
+ - (id<MTLTexture>)newTextureWithDescriptor: (MTLTextureDescriptor*)descriptor
