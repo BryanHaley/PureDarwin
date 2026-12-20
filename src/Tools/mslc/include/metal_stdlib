@@ -34,6 +34,8 @@
 #define M_2_SQRTPI_F 1.12837916709551257390f
 #define M_SQRT2_F    1.41421356237309504880f
 #define M_SQRT1_2_F  0.707106781186547524401f
+#define INFINITY __builtin_inff()
+#define NAN __builtin_nanf("")
 
 typedef unsigned char uchar;
 typedef unsigned short ushort;
@@ -359,6 +361,41 @@ PD_LDEXP(half, int4, half4)
 
 PD_I1(abs, "s", int, "i32")
 PD_I1(abs, "s", short, "i16")
+
+// integer bit functions: air.<op>.<s|u>.<type>
+#define PD_IBITS(T, s, t)                                                                                           \
+  PD_I1(popcount, s, T, t)                                                                                          \
+  PD_I1(clz, s, T, t)                                                                                               \
+  PD_I1(ctz, s, T, t)                                                                                               \
+  PD_I1(reverse_bits, s, T, t)                                                                                      \
+  PD_ATTR T extract_bits(T, uint, uint) __asm__("air.extract_bits." s "." t);                                       \
+  PD_ATTR T##2 extract_bits(T##2, uint, uint) __asm__("air.extract_bits." s ".v2" t);                               \
+  PD_ATTR T##3 extract_bits(T##3, uint, uint) __asm__("air.extract_bits." s ".v3" t);                               \
+  PD_ATTR T##4 extract_bits(T##4, uint, uint) __asm__("air.extract_bits." s ".v4" t);
+PD_IBITS(int, "s", "i32")
+PD_IBITS(uint, "u", "i32")
+PD_IBITS(short, "s", "i16")
+PD_IBITS(ushort, "u", "i16")
+
+// float classification from the bits: fast math would fold x != x away
+#define PD_FCLASS(F, U, B, abs, inf)                                                                                \
+  inline B isnan(F x) { return (as_type<U>(x) & abs) > inf; }                                                       \
+  inline B isinf(F x) { return (as_type<U>(x) & abs) == inf; }                                                      \
+  inline B isfinite(F x) { return (as_type<U>(x) & abs) < inf; }                                                    \
+  inline B signbit(F x) { return (as_type<U>(x) & ~abs) != 0; }
+#define PD_FCLASSV(F, U, B, abs, inf)                                                                               \
+  inline B isnan(F x) { return __builtin_convertvector((as_type<U>(x) & (U)(abs)) > (U)(inf), B); }               \
+  inline B isinf(F x) { return __builtin_convertvector((as_type<U>(x) & (U)(abs)) == (U)(inf), B); }              \
+  inline B isfinite(F x) { return __builtin_convertvector((as_type<U>(x) & (U)(abs)) < (U)(inf), B); }            \
+  inline B signbit(F x) { return __builtin_convertvector((as_type<U>(x) & (U)(~abs)) != (U)(0), B); }
+PD_FCLASS(float, uint, bool, 0x7fffffffu, 0x7f800000u)
+PD_FCLASSV(float2, uint2, bool2, 0x7fffffffu, 0x7f800000u)
+PD_FCLASSV(float3, uint3, bool3, 0x7fffffffu, 0x7f800000u)
+PD_FCLASSV(float4, uint4, bool4, 0x7fffffffu, 0x7f800000u)
+PD_FCLASS(half, ushort, bool, (ushort)0x7fff, (ushort)0x7c00)
+PD_FCLASSV(half2, ushort2, bool2, (ushort)0x7fff, (ushort)0x7c00)
+PD_FCLASSV(half3, ushort3, bool3, (ushort)0x7fff, (ushort)0x7c00)
+PD_FCLASSV(half4, ushort4, bool4, (ushort)0x7fff, (ushort)0x7c00)
 
 // dot and the derivatives have no fast variant
 #define PD_DOT(T, t)                                                                                                \
