@@ -1,0 +1,262 @@
+diff -ruN a/include/Metal/MTLCommandBuffer.h b/include/Metal/MTLCommandBuffer.h
+--- a/include/Metal/MTLCommandBuffer.h
++++ b/include/Metal/MTLCommandBuffer.h
+@@ -17,6 +17,22 @@
+ @protocol MTLCommandQueue;
+ @protocol MTLRenderCommandEncoder;
+ 
++MTL_EXTERN NSString* const MTLCommandBufferErrorDomain;
++
++typedef NS_ENUM(NSUInteger, MTLCommandBufferError) {
++	MTLCommandBufferErrorNone = 0,
++	MTLCommandBufferErrorInternal = 1,
++	MTLCommandBufferErrorTimeout = 2,
++	MTLCommandBufferErrorPageFault = 3,
++	MTLCommandBufferErrorAccessRevoked = 4,
++	MTLCommandBufferErrorNotPermitted = 7,
++	MTLCommandBufferErrorOutOfMemory = 8,
++	MTLCommandBufferErrorInvalidResource = 9,
++	MTLCommandBufferErrorMemoryless = 10,
++	MTLCommandBufferErrorDeviceRemoved = 11,
++	MTLCommandBufferErrorStackOverflow = 12,
++};
++
+ @class MTLComputePassDescriptor;
+ @class MTLRenderPassDescriptor;
+ 
+diff -ruN a/include/Metal/MTLDevice.h b/include/Metal/MTLDevice.h
+--- a/include/Metal/MTLDevice.h
++++ b/include/Metal/MTLDevice.h
+@@ -22,6 +22,7 @@
+ @class MTLComputePipelineDescriptor;
+ @class MTLAutoreleasedComputePipelineReflection;
+ @class MTLRenderPipelineDescriptor;
++@class MTLMeshRenderPipelineDescriptor;
+ @class MTLTextureDescriptor;
+ @class MTLTileRenderPipelineDescriptor;
+ @class MTLSamplerDescriptor;
+@@ -94,6 +95,11 @@
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                                                              error: (NSError**)error;
+ 
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor: (MTLMeshRenderPipelineDescriptor*)descriptor
++                                                                options: (MTLPipelineOption)options
++                                                             reflection: (id*)reflection
++                                                                  error: (NSError**)error;
++
+ - (id<MTLCommandQueue>)newCommandQueue;
+ 
+ - (id<MTLBuffer>)newBufferWithLength: (NSUInteger)length
+diff -ruN a/include/Metal/MTLRenderPipeline.h b/include/Metal/MTLRenderPipeline.h
+--- a/include/Metal/MTLRenderPipeline.h
++++ b/include/Metal/MTLRenderPipeline.h
+@@ -160,6 +160,30 @@
+ 
+ @end
+ 
++// mesh shaders are not supported: a device makes no pipeline from this
++MTL_EXPORT
++@interface MTLMeshRenderPipelineDescriptor : NSObject <NSCopying>
++
++@property(nullable, copy, nonatomic) NSString* label;
++@property(nullable, readwrite, nonatomic, strong) id<MTLFunction> objectFunction;
++@property(nullable, readwrite, nonatomic, strong) id<MTLFunction> meshFunction;
++@property(nullable, readwrite, nonatomic, strong) id<MTLFunction> fragmentFunction;
++@property(readwrite, nonatomic) NSUInteger maxTotalThreadsPerObjectThreadgroup;
++@property(readwrite, nonatomic) NSUInteger maxTotalThreadsPerMeshThreadgroup;
++@property(readwrite, nonatomic) NSUInteger maxTotalThreadgroupsPerMeshGrid;
++@property(readwrite, nonatomic) NSUInteger payloadMemoryLength;
++@property(readwrite, nonatomic) NSUInteger rasterSampleCount;
++@property(readwrite, nonatomic, getter=isAlphaToCoverageEnabled) BOOL alphaToCoverageEnabled;
++@property(readwrite, nonatomic, getter=isAlphaToOneEnabled) BOOL alphaToOneEnabled;
++@property(readwrite, nonatomic, getter=isRasterizationEnabled) BOOL rasterizationEnabled;
++@property(readonly) MTLRenderPipelineColorAttachmentDescriptorArray* colorAttachments;
++@property(nonatomic) MTLPixelFormat depthAttachmentPixelFormat;
++@property(nonatomic) MTLPixelFormat stencilAttachmentPixelFormat;
++
++- (void)reset;
++
++@end
++
+ @protocol MTLRenderPipelineState <NSObject>
+ 
+ @property(readonly) id<MTLDevice> device;
+diff -ruN a/src/Metal/MTLCommandBuffer.mm b/src/Metal/MTLCommandBuffer.mm
+--- a/src/Metal/MTLCommandBuffer.mm
++++ b/src/Metal/MTLCommandBuffer.mm
+@@ -9,6 +9,9 @@
+ #import <Metal/stubs.h>
+ #import <Metal/MTLRenderCommandEncoderInternal.h>
+ #import <Metal/MTLBlitCommandEncoderInternal.h>
++#include <mach/mach_time.h>
++
++MTL_EXTERN NSString* const MTLCommandBufferErrorDomain = @"MTLCommandBufferErrorDomain";
+ 
+ #if DARLING_METAL_ENABLED
+ @interface MTLCommandBufferInternal (Status)
+@@ -61,6 +64,15 @@
+ {
+ 	std::shared_ptr<Indium::CommandBuffer> _commandBuffer;
+ 	volatile MTLCommandBufferStatus _status;
++	CFTimeInterval _gpuStart, _gpuEnd;
++}
++
++static CFTimeInterval now(void)
++{
++	static mach_timebase_info_data_t tb;
++	if (tb.denom == 0)
++		mach_timebase_info(&tb);
++	return (double)mach_absolute_time() * tb.numer / tb.denom / 1e9;
+ }
+ 
+ @synthesize device = _device;
+@@ -145,6 +157,18 @@
+ - (void)_setCompleted
+ {
+ 	_status = MTLCommandBufferStatusCompleted;
++	if (_gpuEnd == 0)
++		_gpuEnd = now();
++}
++
++- (CFTimeInterval)GPUStartTime
++{
++	return _gpuStart;
++}
++
++- (CFTimeInterval)GPUEndTime
++{
++	return _gpuEnd;
+ }
+ 
+ - (void)addCompletedHandler: (MTLCommandBufferHandler)block
+@@ -155,7 +179,7 @@
+ - (void)waitUntilCompleted
+ {
+ 	_commandBuffer->waitUntilCompleted();
+-	_status = MTLCommandBufferStatusCompleted;
++	[self _setCompleted];
+ }
+ 
+ - (void)presentDrawable: (id<MTLDrawable>)drawable
+@@ -189,6 +213,7 @@
+ 	// status follows the buffer: the wrapper holds it until the device thread is done with it
+ 	_commandBuffer->addCompletedHandler(MTLCommandBufferHandlerWrapper(nil, self));
+ 	_status = MTLCommandBufferStatusCommitted;
++	_gpuStart = now();
+ 	_commandBuffer->commit();
+ }
+ 
+diff -ruN a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -425,6 +425,18 @@
+ 	return [[MTLRenderPipelineStateInternal alloc] initWithState: pso device: self label: descriptor.label];
+ }
+ 
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor: (MTLMeshRenderPipelineDescriptor*)descriptor
++                                                                options: (MTLPipelineOption)options
++                                                             reflection: (id*)reflection
++                                                                  error: (NSError**)error
++{
++	if (error) {
++		*error = [NSError errorWithDomain: NSPOSIXErrorDomain code: ENOTSUP
++		                         userInfo: @{ NSLocalizedDescriptionKey: @"mesh shaders are not supported" }];
++	}
++	return nil;
++}
++
+ - (id<MTLCommandQueue>)newCommandQueue
+ {
+ 	auto queue = _device->newCommandQueue();
+diff -ruN a/src/Metal/MTLRenderPipeline.mm b/src/Metal/MTLRenderPipeline.mm
+--- a/src/Metal/MTLRenderPipeline.mm
++++ b/src/Metal/MTLRenderPipeline.mm
+@@ -245,6 +245,88 @@
+ 
+ @end
+ 
++@implementation MTLMeshRenderPipelineDescriptor
++
++@synthesize label = _label;
++@synthesize objectFunction = _objectFunction;
++@synthesize meshFunction = _meshFunction;
++@synthesize fragmentFunction = _fragmentFunction;
++@synthesize maxTotalThreadsPerObjectThreadgroup = _maxTotalThreadsPerObjectThreadgroup;
++@synthesize maxTotalThreadsPerMeshThreadgroup = _maxTotalThreadsPerMeshThreadgroup;
++@synthesize maxTotalThreadgroupsPerMeshGrid = _maxTotalThreadgroupsPerMeshGrid;
++@synthesize payloadMemoryLength = _payloadMemoryLength;
++@synthesize rasterSampleCount = _rasterSampleCount;
++@synthesize alphaToCoverageEnabled = _alphaToCoverageEnabled;
++@synthesize alphaToOneEnabled = _alphaToOneEnabled;
++@synthesize rasterizationEnabled = _rasterizationEnabled;
++@synthesize colorAttachments = _colorAttachments;
++@synthesize depthAttachmentPixelFormat = _depthAttachmentPixelFormat;
++@synthesize stencilAttachmentPixelFormat = _stencilAttachmentPixelFormat;
++
++- (instancetype)init
++{
++	self = [super init];
++	if (self != nil) {
++		_colorAttachments = [MTLRenderPipelineColorAttachmentDescriptorArray new];
++		[self reset];
++	}
++	return self;
++}
++
++- (void)reset
++{
++	[_label release];
++	_label = nil;
++	[_objectFunction release];
++	_objectFunction = nil;
++	[_meshFunction release];
++	_meshFunction = nil;
++	[_fragmentFunction release];
++	_fragmentFunction = nil;
++	_maxTotalThreadsPerObjectThreadgroup = 0;
++	_maxTotalThreadsPerMeshThreadgroup = 0;
++	_maxTotalThreadgroupsPerMeshGrid = 0;
++	_payloadMemoryLength = 0;
++	_rasterSampleCount = 1;
++	_alphaToCoverageEnabled = NO;
++	_alphaToOneEnabled = NO;
++	_rasterizationEnabled = YES;
++	_depthAttachmentPixelFormat = MTLPixelFormatInvalid;
++	_stencilAttachmentPixelFormat = MTLPixelFormatInvalid;
++}
++
++- (void)dealloc
++{
++	[_label release];
++	[_objectFunction release];
++	[_meshFunction release];
++	[_fragmentFunction release];
++	[_colorAttachments release];
++	[super dealloc];
++}
++
++- (id)copyWithZone: (NSZone*)zone
++{
++	MTLMeshRenderPipelineDescriptor* d = [[MTLMeshRenderPipelineDescriptor allocWithZone: zone] init];
++	d.label = _label;
++	d.objectFunction = _objectFunction;
++	d.meshFunction = _meshFunction;
++	d.fragmentFunction = _fragmentFunction;
++	d.maxTotalThreadsPerObjectThreadgroup = _maxTotalThreadsPerObjectThreadgroup;
++	d.maxTotalThreadsPerMeshThreadgroup = _maxTotalThreadsPerMeshThreadgroup;
++	d.maxTotalThreadgroupsPerMeshGrid = _maxTotalThreadgroupsPerMeshGrid;
++	d.payloadMemoryLength = _payloadMemoryLength;
++	d.rasterSampleCount = _rasterSampleCount;
++	d.alphaToCoverageEnabled = _alphaToCoverageEnabled;
++	d.alphaToOneEnabled = _alphaToOneEnabled;
++	d.rasterizationEnabled = _rasterizationEnabled;
++	d.depthAttachmentPixelFormat = _depthAttachmentPixelFormat;
++	d.stencilAttachmentPixelFormat = _stencilAttachmentPixelFormat;
++	return d;
++}
++
++@end
++
+ @implementation MTLRenderPipelineColorAttachmentDescriptorArray
+ 
+ #if DARLING_METAL_ENABLED
