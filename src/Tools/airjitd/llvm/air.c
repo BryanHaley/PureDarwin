@@ -1300,6 +1300,10 @@ int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *fl
     return -2;
   a.op = a.call.name;
 
+  // depth textures and gathers have no CPU runtime
+  if (strstr(a.op, "depth_2d") || strstr(a.op, "depth_cube") || !strncmp(a.op, "gather", 6) ||
+      !strncmp(a.op, "calculate_", 10))
+    return -2;
   lower = ir_is_math(a.call.op) ? air_math : lowerings[a.call.op];
   // the caller logs the name as having no runtime
   if (!lower)

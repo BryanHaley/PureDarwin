@@ -2104,6 +2104,8 @@ static struct img new_depth(uint8_t *base, uint32_t bsize, const struct PDDrawTe
   ci.imageType = VK_IMAGE_TYPE_2D, ci.format = r.f, ci.extent.width = t->w, ci.extent.height = t->h, ci.extent.depth = 1;
   ci.mipLevels = 1, ci.arrayLayers = 1, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
   ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+    ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
   if (arena.nimg == 64)
     decline("too many images");
   CK(vkCreateImage(dev, &ci, 0, &r.i));
@@ -4297,6 +4299,122 @@ static struct img *res_depth(uint8_t *base, uint32_t bsize, const struct PDDrawT
   return &r->im;
 }
 
+// a depth texture with several slices or levels, for sampling: the depth plane of each from the bridge, after
+// anything the GPU rendered into those bytes is back there
+static struct img layered_depth(uint8_t *base, uint32_t bsize, const struct PDDrawTex *t, const struct PDTexLayout *l,
+                                int view) {
+  VkImageCreateInfo ci = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+  VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+  VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+  VkMemoryRequirements rq;
+  VkFormatProperties fp;
+  VkDeviceMemory m;
+  VkBufferImageCopy cp[96];
+  VkCommandBuffer cb;
+  struct img r = { 0 };
+  struct buf st;
+  unsigned f = t->fmt, bpp = fmts[f].bpp, db = f == 25 ? 2 : 4, levels = l->levels ? l->levels : 1;
+  unsigned layers = l->slices ? l->slices : 1, n = 0;
+  uint64_t total = 0, at = 0, span = (uint64_t)(layers - 1) * l->sliceBytes + (uint64_t)t->bpr * t->h;
+
+  if (l->type == 7 || levels > 16)
+    decline("depth texture type %u", l->type);
+  for (unsigned k = 1; k < levels; k++)
+    span = span > l->level[k].off + (uint64_t)l->level[k].bpr * mip_dim(t->h, k) ? span
+                                                                                : l->level[k].off + (uint64_t)l->level[k].bpr * mip_dim(t->h, k);
+  if (t->off > bsize || span > bsize - t->off)
+    decline("depth texture outside the bridge");
+  if (resident_mode)
+    sync_range(t->off, (uint32_t)span);
+  r.t = *t, r.l = *l, r.f = fmts[f].vk, r.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+  format_props(r.f, &fp);
+  if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+    decline("depth format %u not sampled here", f);
+  ci.imageType = VK_IMAGE_TYPE_2D, ci.format = r.f, ci.extent.width = t->w, ci.extent.height = t->h, ci.extent.depth = 1;
+  ci.mipLevels = levels, ci.arrayLayers = layers, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (layers % 6 == 0 && t->w == t->h)
+    ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+  if (arena.nimg == 64)
+    decline("too many images");
+  CK(vkCreateImage(dev, &ci, 0, &r.i));
+  arena.img[arena.nimg++] = r.i;
+  vkGetImageMemoryRequirements(dev, r.i, &rq);
+  ai.allocationSize = rq.size, ai.memoryTypeIndex = mem_type_pref(rq.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  CK(vkAllocateMemory(dev, &ai, 0, &m));
+  arena.mem[arena.nmem++] = m;
+  CK(vkBindImageMemory(dev, r.i, m, 0));
+
+  for (unsigned s = 0; s < layers; s++)
+    for (unsigned k = 0; k < levels; k++)
+      total += (uint64_t)mip_dim(t->w, k) * mip_dim(t->h, k) * db;
+  st = new_buf(total + 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+  for (unsigned s = 0; s < layers; s++) {
+    for (unsigned k = 0; k < levels && n < 96; k++, n++) {
+      uint32_t w = mip_dim(t->w, k), h = mip_dim(t->h, k), bpr = k ? l->level[k].bpr : t->bpr;
+      const uint8_t *src = base + t->off + (uint64_t)s * l->sliceBytes + (k ? l->level[k].off : 0);
+
+      for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+          memcpy((uint8_t *)st.map + at + ((uint64_t)y * w + x) * db, src + (uint64_t)y * bpr + (uint64_t)x * bpp, db);
+      memset(&cp[n], 0, sizeof(cp[n]));
+      cp[n].bufferOffset = at, cp[n].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      cp[n].imageSubresource.mipLevel = k, cp[n].imageSubresource.baseArrayLayer = s, cp[n].imageSubresource.layerCount = 1;
+      cp[n].imageExtent.width = w, cp[n].imageExtent.height = h, cp[n].imageExtent.depth = 1;
+      at += (uint64_t)w * h * db;
+    }
+  }
+  pd_vk_last.up_bytes += total;
+  cb = begin();
+  barrier_a(cb, r.i, r.aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+  copy_b2i(cb, &st, r.i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, cp);
+  barrier_a(cb, r.i, r.aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+  submit(cb);
+
+  vi.image = r.i, vi.format = r.f, vi.viewType = (VkImageViewType)view;
+  vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, vi.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+  vi.subresourceRange.layerCount = view == VK_IMAGE_VIEW_TYPE_2D ? 1 : VK_REMAINING_ARRAY_LAYERS;
+  CK(vkCreateImageView(dev, &vi, 0, &r.v));
+  arena.view[arena.nview++] = r.v;
+  return r;
+}
+
+// a depth texture a shader samples or reads: the depth aspect of the image draws render it into (resident: the
+// same image) for one 2D slice and level, else a copy with every slice and level
+static struct img sampled_depth(uint8_t *base, uint32_t bsize, const struct PDDrawTex *t, const struct PDTexLayout *l,
+                                int view) {
+  VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+  struct img *im, r;
+
+  if (t->fmt >= NFMTS || t->fmt == 28)
+    decline("stencil texture %u sampled", t->fmt);
+  if ((l && (l->levels > 1 || l->slices > 1)) || view != VK_IMAGE_VIEW_TYPE_2D) {
+    if (!l)
+      decline("depth texture %u is an array or cube without a layout", t->fmt);
+    return layered_depth(base, bsize, t, l, view);
+  }
+  if (resident_mode) {
+    im = res_depth(base, bsize, t, 0);
+  } else {
+    r = new_depth(base, bsize, t);
+    im = &r;
+  }
+  if (!(im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT))
+    return *im;
+  // tv[0] (a 1D view type, which depth images never take) keeps the depth-only view
+  if (!im->tv[0]) {
+    vi.image = im->i, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = im->f;
+    vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, vi.subresourceRange.levelCount = 1;
+    vi.subresourceRange.layerCount = 1;
+    CK(vkCreateImageView(dev, &vi, 0, &im->tv[0]));
+    if (!resident_mode)
+      arena.view[arena.nview++] = im->tv[0];
+  }
+  r = *im;
+  r.v = im->tv[0];
+  return r;
+}
+
 // a pass's clear on the GPU: nonzero when the attachment is resident and the clear was recorded
 static int vk_clear_locked(const struct PDDrawTex *t, const float *value, uint32_t stencil, int which);
 
@@ -4379,7 +4497,7 @@ static VkSampler keep_sampler(VkSamplerCreateInfo *ci) {
   return s;
 }
 
-static VkSampler bound_sampler(uint32_t flags) {
+static VkSampler bound_sampler(uint32_t flags, int compare) {
   VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
 
   // unknown state (0): linear and clamped like the CPU path
@@ -4397,6 +4515,11 @@ static VkSampler bound_sampler(uint32_t flags) {
   } else if (flags & 0x40000000u) {
     ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, ci.maxLod = 0.25f;
   }
+  // MTLCompareFunction and VkCompareOp share their order. Unknown: less-or-equal
+  if (compare) {
+    ci.compareEnable = VK_TRUE;
+    ci.compareOp = PD_SAMP_COMPARE(flags) ? (VkCompareOp)(PD_SAMP_COMPARE(flags) - 1) : VK_COMPARE_OP_LESS_OR_EQUAL;
+  }
   return keep_sampler(&ci);
 }
 
@@ -4412,8 +4535,8 @@ static float half_to_float(uint16_t h) {
 }
 
 // a constexpr sampler from its whole AIR state: the flags word's filters and addressing, plus the border colour,
-// anisotropy and lod clamp only the state carries. Comparison samplers wait for sample_compare in air2spv
-static VkSampler const_sampler(uint64_t state) {
+// anisotropy, lod clamp and compare function only the state carries
+static VkSampler const_sampler(uint64_t state, int compare) {
   uint32_t flags = a2s_sampler_flags(state);
   struct a2s_sampler_desc d;
   VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -4437,6 +4560,13 @@ static VkSampler const_sampler(uint64_t state) {
   if (d.anisotropy > 1 && lim.anisotropy > 1) {
     ci.anisotropyEnable = VK_TRUE;
     ci.maxAnisotropy = d.anisotropy < lim.anisotropy ? (float)d.anisotropy : lim.anisotropy;
+  }
+  // MSL's compare_func: 1 less, 2 less_equal, 3 greater, 4 greater_equal, 5 equal, 6 not_equal, 7 always
+  if (compare && d.compare && d.compare < 8) {
+    static const VkCompareOp op[8] = { VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_LESS_OR_EQUAL,
+                                       VK_COMPARE_OP_GREATER, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_EQUAL,
+                                       VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_ALWAYS };
+    ci.compareEnable = VK_TRUE, ci.compareOp = op[d.compare];
   }
   return keep_sampler(&ci);
 }
@@ -5137,7 +5267,11 @@ static void bind_stage_one(struct stage_res *s, const struct a2s_resource *r, ui
 
         if (!l && view != VK_IMAGE_VIEW_TYPE_2D && view != VK_IMAGE_VIEW_TYPE_3D)
           decline("texture %u is an array or cube without a layout", r->metal);
-        if (resident_mode) {
+        if (tt.fmt < NFMTS && fmts[tt.fmt].kind == 'd') {
+          if (r->storage)
+            decline("depth texture %u written by a shader", r->metal);
+          jobimgs[njobimgs] = sampled_depth(base, bsize, &tt, l, view);
+        } else if (resident_mode) {
           // the job's copy of the resident image, with the view this shader declares
           struct resident *rr;
           struct img *im = res_image(base, bsize, &tt, l, r->dim == 3 && !l, &rr);
@@ -5165,9 +5299,9 @@ static void bind_stage_one(struct stage_res *s, const struct a2s_resource *r, ui
         s->scratch = &jobimgs[njobimgs++];
       }
     } else if (r->kind == A2S_RES_SAMPLER) {
-      s->samp[r->metal] = bound_sampler(r->metal < 16 ? samp[r->metal] : 0);
+      s->samp[r->metal] = bound_sampler(r->metal < 16 ? samp[r->metal] : 0, (int)r->compare);
     } else if (r->kind == A2S_RES_CONST_SAMPLER) {
-      s->samp[16 + r->metal] = const_sampler(r->state);
+      s->samp[16 + r->metal] = const_sampler(r->state, (int)r->compare);
     }
   }
 }

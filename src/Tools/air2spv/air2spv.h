@@ -35,6 +35,8 @@ struct a2s_resource {
   uint32_t levels;
   // bound samplers: the bool spec constant that is true when the sampler addresses texels and false for 0..1
   uint32_t spec_id;
+  // samplers a depth comparison uses
+  uint32_t compare;
   // written float textures: the id of the bool spec constant 48 + metal (normalized format), 0 none
   uint32_t unorm_spec;
   // storage textures: the id of the bool spec constant 64 + metal (BGRA bytes bound as RGBA), 0 none

@@ -528,7 +528,7 @@ namespace IndiumPD {
 		_flags = (d.minFilter == Indium::SamplerMinMagFilter::Linear ? 1u : 0) |
 		         (d.magFilter == Indium::SamplerMinMagFilter::Linear ? 4u : 0) | (uint32_t)d.sAddressMode << 8 |
 		         (uint32_t)d.tAddressMode << 12 | (uint32_t)d.rAddressMode << 16 | (uint32_t)d.mipFilter << 4 |
-		         (d.normalizedCoordinates ? 0x80000000u : 0) | PD_SAMP_VALID;
+		         (d.normalizedCoordinates ? 0x80000000u : 0) | ((uint32_t)d.compareFunction + 1) << 20 | PD_SAMP_VALID;
 		if (getenv("PD_INDIUM_TRACE")) {
 			static int shown;
 

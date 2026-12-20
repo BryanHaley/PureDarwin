@@ -293,24 +293,51 @@ static uint32_t join_lane(struct a2s *a, uint32_t v, unsigned n, uint32_t et, ui
 }
 
 // air.sample_texture_<type>[_grad](tex, sampler, coord[, slice], [gradients,] i1, offset, i1, lod, min lod, i32):
-// a float right after an i1 is the lod (or bias), any other the min lod
+// a float right after an i1 is the lod (or bias), any other the min lod. sample_depth_* takes the same,
+// sample_compare_depth_* an i32 1 before the coordinate and the reference after it. gather_<texture|depth>_*
+// (tex, sampler, coord[, slice], i1, offset, component) and gather_compare_depth_* (tex, sampler, coord[, slice],
+// reference, i1, offset)
 static int air_sample(struct a2s *a, struct call *c) {
   struct handle tex = a2s_handle(a, arg_v(c, 0)), smp = a2s_handle(a, arg_v(c, 1));
-  const char *ty = c->op + 15;
+  const char *ty = strstr(c->op, "texture_") ? strstr(c->op, "texture_") + 8 : strstr(c->op, "depth_") + 6;
   int arrayed = strstr(ty, "_array") != 0, grad = strstr(ty, "_grad") != 0;
-  uint32_t img, sm, si, w[16], n = 0, mask = 0, v4, ft = spv_t_float(&a->s), coord, gx = 0, gy = 0;
+  int gather = !strncmp(c->op, "gather", 6), compare = strstr(c->op, "_compare_") != 0;
+  uint32_t img, sm, si, w[16], n = 0, mask = 0, v4, ft = spv_t_float(&a->s), coord, gx = 0, gy = 0, dref = 0, comp = 0;
   int explicit_lod = a->stage != A2S_FRAGMENT, lod_given = 0, prev_i1 = 0;
   uint32_t lod = 0, bias = 0, off = 0;
   LLVMValueRef ov = 0, lv = 0, lg = 0;
-  unsigned k = 3;
+  unsigned k = 2, at;
 
   if (tex.cube_as_array)
     a2s_fail(a, "cube texture sampled and read by texel");
-  coord = arg(a, c, 2);
+  // calculate_<clamped|unclamped>_lod_*(tex, sampler, coord): only fragment shaders have derivatives, elsewhere 0
+  if (!strncmp(c->op, "calculate_", 10)) {
+    uint32_t q = spv_c_f32(&a->s, 0);
+
+    if (a->stage == A2S_FRAGMENT) {
+      img = a2s_op1(a, SpvOpLoad, tex.type, tex.var);
+      sm = a2s_op1(a, SpvOpLoad, smp.type, smp.var);
+      si = a2s_op2(a, SpvOpSampledImage, spv_t_sampled(&a->s, tex.type), img, sm);
+      spv_cap(&a->s, SpvCapabilityImageQuery);
+      q = a2s_op2(a, SpvOpImageQueryLod, spv_t_vec(&a->s, ft, 2), si, arg(a, c, 2));
+      q = a2s_op(a, SpvOpCompositeExtract, ft, (uint32_t[]){ q, c->op[10] == 'c' ? 0 : 1 }, 2);
+    }
+    a2s_set(a, c->in, q);
+    return 1;
+  }
+  if (compare && LLVMGetTypeKind(arg_t(c, k)) == LLVMIntegerTypeKind)
+    k++;
+  at = k;
+  coord = arg(a, c, k++);
   // an array's layer joins the coordinate as a float
-  if (arrayed && c->n > 3) {
+  if (arrayed && c->n > k) {
     uint32_t layer = a2s_op1(a, SpvOpConvertUToF, ft, arg(a, c, k++));
-    coord = join_lane(a, coord, a2s_lanes(arg_t(c, 2)), ft, layer);
+    coord = join_lane(a, coord, a2s_lanes(arg_t(c, at)), ft, layer);
+  }
+  if (compare) {
+    dref = arg(a, c, k++);
+    if (smp.res >= 0)
+      a->r->res[smp.res].compare = 1;
   }
 
   for (; k < c->n; k++) {
@@ -319,7 +346,11 @@ static int air_sample(struct a2s *a, struct call *c) {
     int isint = LLVMGetTypeKind(a2s_scalar(vt)) == LLVMIntegerTypeKind;
     int i1 = isint && LLVMGetIntTypeWidth(a2s_scalar(vt)) == 1;
 
-    if (LLVMGetTypeKind(vt) == LLVMVectorTypeKind && isint) {
+    if (gather && isint && !i1 && LLVMGetTypeKind(vt) != LLVMVectorTypeKind) {
+      if (!LLVMIsAConstantInt(v))
+        a2s_fail(a, "gather of a component that is not a constant");
+      comp = spv_c_u32(&a->s, (uint32_t)LLVMConstIntGetZExtValue(v));
+    } else if (LLVMGetTypeKind(vt) == LLVMVectorTypeKind && isint) {
       ov = v;
     } else if (LLVMGetTypeKind(vt) == LLVMVectorTypeKind) {
       if (!gx)
@@ -362,7 +393,7 @@ static int air_sample(struct a2s *a, struct call *c) {
 
   // texel coordinates over the level 0 size give what a normalized sampler takes
   if ((smp.pixel_const || smp.pixel_spec) && !arrayed && !tex.cube && !tex.three) {
-    LLVMTypeRef ct = arg_t(c, 2);
+    LLVMTypeRef ct = arg_t(c, at);
     unsigned nl = a2s_lanes(ct);
     uint32_t iv = spv_t_vec(&a->s, spv_t_int(&a->s), nl), fv = a2s_type(a, ct), sz, div;
 
@@ -374,6 +405,18 @@ static int air_sample(struct a2s *a, struct call *c) {
 
   si = a2s_op2(a, SpvOpSampledImage, spv_t_sampled(&a->s, tex.type), img, sm);
   w[0] = si;
+  if (gather) {
+    w[n++] = compare ? dref : comp ? comp : spv_c_u32(&a->s, 0);
+    if (off && !tex.cube)
+      w[n++] = SpvImageOperandsConstOffsetMask, w[n++] = off;
+    v4 = a2s_op(a, compare ? SpvOpImageDrefGather : SpvOpImageGather, spv_t_vec(&a->s, elem_type(a, tex), 4), w, n);
+    if (tex.res >= 0 && a->r->res[tex.res].elem == 's')
+      v4 = a2s_op1(a, SpvOpBitcast, spv_t_vec(&a->s, spv_t_uint(&a->s), 4), v4);
+    texel_result(a, c, v4, texel_type(c));
+    return 1;
+  }
+  if (compare)
+    w[n++] = dref;
   if (grad && gx && gy)
     mask |= SpvImageOperandsGradMask;
   else if (lod_given || explicit_lod)
@@ -396,6 +439,14 @@ static int air_sample(struct a2s *a, struct call *c) {
       w[n++] = off;
   }
 
+  if (compare) {
+    uint32_t d = a2s_op(a, mask & (SpvImageOperandsLodMask | SpvImageOperandsGradMask) ? SpvOpImageSampleDrefExplicitLod
+                                                                                        : SpvOpImageSampleDrefImplicitLod,
+                        ft, w, n);
+    texel_result(a, c, a2s_op(a, SpvOpCompositeConstruct, spv_t_vec(&a->s, ft, 4), (uint32_t[]){ d, d, d, d }, 4),
+                 texel_type(c));
+    return 1;
+  }
   v4 = a2s_op(a, mask & (SpvImageOperandsLodMask | SpvImageOperandsGradMask) ? SpvOpImageSampleExplicitLod : SpvOpImageSampleImplicitLod,
               spv_t_vec(&a->s, elem_type(a, tex), 4), w, n);
   // a signed image's texels as unsigned lanes, as reads give them
@@ -461,11 +512,11 @@ static int air_read_tex(struct a2s *a, struct call *c) {
   unsigned next;
 
   w[n++] = img;
-  w[n++] = texel_coord(a, c, tex, c->op + 13, &next);
-  // texel buffers have no levels
+  w[n++] = texel_coord(a, c, tex, c->op + (c->op[5] == 't' ? 13 : 11), &next);
+  // texel buffers have no levels, a multisample texture's operand after the coordinate is the sample
   if (!storage && !(tex.res >= 0 && a->r->res[tex.res].texel)) {
     w[n++] = SpvImageOperandsLodMask;
-    w[n++] = c->n > next ? arg(a, c, next) : spv_c_u32(&a->s, 0);
+    w[n++] = c->n > next && !strstr(c->op, "_ms") ? arg(a, c, next) : spv_c_u32(&a->s, 0);
   }
 
   v4 = a2s_op(a, storage ? SpvOpImageRead : SpvOpImageFetch, vt, w, n);
@@ -570,14 +621,23 @@ static int air_tex_size(struct a2s *a, struct call *c) {
   struct handle tex = a2s_handle(a, arg_v(c, 0));
   int storage = tex.res >= 0 && a->r->res[tex.res].storage;
   const char *what = c->op + 4;
-  uint32_t img = a2s_op1(a, SpvOpLoad, tex.type, tex.var), ut = spv_t_uint(&a->s), sz, r;
+  uint32_t ut = spv_t_uint(&a->s), sz, r, img;
   unsigned comps = 2 + (tex.arrayed || tex.three ? 1 : 0), pick;
 
+  // a texture written at several levels is an array of level views: level 0's view has the full size
+  img = a2s_op1(a, SpvOpLoad, tex.type,
+                tex.levels ? a2s_op2(a, SpvOpAccessChain, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, tex.type), tex.var,
+                                     spv_c_u32(&a->s, 0))
+                           : tex.var);
   spv_cap(&a->s, SpvCapabilityImageQuery);
   // a texel buffer's size is its texel count
   if (tex.res >= 0 && a->r->res[tex.res].texel) {
     r = what[0] == 'w' ? a2s_op1(a, SpvOpImageQuerySize, ut, img) : spv_c_u32(&a->s, 1);
     a2s_set(a, c->in, a2s_mask(a, c->rt, r));
+    return 1;
+  }
+  if (!strncmp(what, "num_samples", 11)) {
+    a2s_set(a, c->in, a2s_mask(a, c->rt, spv_c_u32(&a->s, 1)));
     return 1;
   }
   if (!strncmp(what, "num_mip_levels", 14)) {
@@ -774,18 +834,81 @@ static int air_pack(struct a2s *a, struct call *c) {
   return 1;
 }
 
+// air.atomic.texture_<type>.<op>.<s|u>.i32(tex, coord[, slice], [expected ptr,] [value,] order, scope): the
+// same operations on a texel, through a texel pointer (iface.c gives such images R32ui or R32i)
+static int air_image_atomic(struct a2s *a, struct call *c, const char *q) {
+  struct handle tex = a2s_handle(a, arg_v(c, 0));
+  const char *opn = strchr(q, '.') + 1;
+  int sgn = strstr(opn, ".s.") != NULL;
+  uint32_t ut = spv_t_uint(&a->s), et = sgn ? spv_t_int(&a->s) : ut, var = tex.var, coord, wp, w[6], r = 0;
+  uint32_t scope = spv_c_u32(&a->s, SpvScopeDevice), sem = spv_c_u32(&a->s, 0);
+  unsigned next, op;
+
+  coord = texel_coord(a, c, tex, q + 8, &next);
+  if (tex.levels)
+    var = a2s_op2(a, SpvOpAccessChain, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, tex.type), var, spv_c_u32(&a->s, 0));
+  wp = a2s_op(a, SpvOpImageTexelPointer, spv_t_ptr(&a->s, SpvStorageClassImage, et),
+              (uint32_t[]){ var, coord, spv_c_u32(&a->s, 0) }, 3);
+
+  if (!strncmp(opn, "load", 4)) {
+    r = a2s_op(a, SpvOpAtomicLoad, et, (uint32_t[]){ wp, scope, sem }, 3);
+    a2s_set(a, c->in, sgn ? a2s_op1(a, SpvOpBitcast, ut, r) : r);
+    return 1;
+  }
+  if (!strncmp(opn, "store", 5)) {
+    uint32_t v = arg(a, c, next);
+    a2s_stmt(a, SpvOpAtomicStore, (uint32_t[]){ wp, scope, sem, sgn ? a2s_op1(a, SpvOpBitcast, et, v) : v }, 4);
+    return 1;
+  }
+  if (!strncmp(opn, "cmpxchg", 7)) {
+    struct aptr e = a2s_ptr(a, arg_v(c, next));
+    LLVMTypeRef i32t = LLVMInt32TypeInContext(a->ctx);
+    uint32_t exp = a2s_load_mem(a, i32t, e, 4), des = arg(a, c, next + 1), old;
+
+    w[0] = wp, w[1] = scope, w[2] = sem, w[3] = sem;
+    w[4] = sgn ? a2s_op1(a, SpvOpBitcast, et, des) : des, w[5] = sgn ? a2s_op1(a, SpvOpBitcast, et, exp) : exp;
+    old = a2s_op(a, SpvOpAtomicCompareExchange, et, w, 6);
+    if (sgn)
+      old = a2s_op1(a, SpvOpBitcast, ut, old);
+    a2s_store_mem(a, i32t, old, e, 4);
+    a2s_set(a, c->in, a2s_op2(a, SpvOpIEqual, spv_t_bool(&a->s), old, exp));
+    return 1;
+  }
+  op = !strncmp(opn, "add", 3)    ? SpvOpAtomicIAdd
+       : !strncmp(opn, "sub", 3)  ? SpvOpAtomicISub
+       : !strncmp(opn, "min", 3)  ? (sgn ? SpvOpAtomicSMin : SpvOpAtomicUMin)
+       : !strncmp(opn, "max", 3)  ? (sgn ? SpvOpAtomicSMax : SpvOpAtomicUMax)
+       : !strncmp(opn, "and", 3)  ? SpvOpAtomicAnd
+       : !strncmp(opn, "or", 2)   ? SpvOpAtomicOr
+       : !strncmp(opn, "xor", 3)  ? SpvOpAtomicXor
+       : !strncmp(opn, "xchg", 4) ? SpvOpAtomicExchange
+                                  : 0;
+  if (!op)
+    a2s_fail(a, "atomic %s", c->op);
+  w[0] = wp, w[1] = scope, w[2] = sem, w[3] = arg(a, c, next);
+  if (sgn)
+    w[3] = a2s_op1(a, SpvOpBitcast, et, w[3]);
+  r = a2s_op(a, op, et, w, 4);
+  a2s_set(a, c->in, sgn ? a2s_op1(a, SpvOpBitcast, ut, r) : r);
+  return 1;
+}
+
 // air.atomic.<global|local>.<op>[.s|.u].<ty>(ptr, [value,] order, scope, volatile) on the word the
 // pointer names: 32 bit integer atomics only
 static int air_atomic(struct a2s *a, struct call *c) {
   const char *q = strchr(c->op, '.') + 1, *opn = strchr(q, '.') + 1;
-  struct aptr p = a2s_ptr(a, arg_v(c, 0));
-  struct root *rt = &a->roots[p.root];
+  struct aptr p;
+  struct root *rt;
   uint32_t ut = spv_t_uint(&a->s), idx, wp, w[6], scope, sem = spv_c_u32(&a->s, 0), r = 0;
   int sgn = strstr(opn, ".s.") != NULL;
   unsigned op;
 
+  if (!strncmp(q, "texture_", 8))
+    return air_image_atomic(a, c, q);
   if (strstr(opn, "f32") || strstr(opn, "f16") || strstr(opn, "i64"))
     a2s_fail(a, "atomic %s", c->op);
+  p = a2s_ptr(a, arg_v(c, 0));
+  rt = &a->roots[p.root];
   idx = p.dyn ? a2s_op2(a, SpvOpIAdd, ut, p.dyn, spv_c_u32(&a->s, p.cst)) : spv_c_u32(&a->s, p.cst);
   idx = a2s_op2(a, SpvOpShiftRightLogical, ut, idx, spv_c_u32(&a->s, 2));
   wp = a2s_word_ptr(a, p.root, idx);

@@ -120,6 +120,9 @@ static uint32_t builtin_vec3(struct a2s *a, SpvBuiltIn bi) {
 static uint32_t builtin_u32(struct a2s *a, SpvBuiltIn bi) {
   uint32_t t = spv_t_uint(&a->s), v = a2s_input_var(a, t, bi, -1);
 
+  // vulkan wants integer fragment inputs flat, built-in ones included
+  if (a->stage == A2S_FRAGMENT)
+    spv_deco(&a->s, v, SpvDecorationFlat, 0);
   return pro_op(a, SpvOpLoad, t, &v, 1);
 }
 
@@ -160,8 +163,9 @@ static int writes_levels(LLVMValueRef p) {
     if (!LLVMIsACallInst(in) || !(callee = LLVMGetCalledValue(in)))
       continue;
     n = LLVMGetValueName2(callee, &l);
-    // the lod operand: after the colour, which follows a slice or face for arrays and cubes
-    at = !strncmp(n, "air.write_texture_2d_array", 26) || !strncmp(n, "air.write_texture_cube", 22) ? 4
+    // the lod operand: after the colour, which follows a slice or face for arrays and cubes, both for cube arrays
+    at = !strncmp(n, "air.write_texture_cube_array", 28)                                          ? 5
+         : !strncmp(n, "air.write_texture_2d_array", 26) || !strncmp(n, "air.write_texture_cube", 22) ? 4
          : !strncmp(n, "air.write_texture_", 18)                                                 ? 3
          : !strncmp(n, "air.write_imageblock_slice", 26)                                         ? 6
                                                                                                  : 0;
@@ -191,12 +195,13 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
   struct a2s_resource *r = add_res(a, A2S_RES_TEXTURE, loc, BIND_TEXTURE + loc);
   const char *lt = strchr(tname, '<');
   uint32_t st, it, var;
-  int cube = !strncmp(tname, "texturecube", 11), arrayed = strstr(tname, "_array") != 0, as_array = 0;
+  int cube = !strncmp(tname, "texturecube", 11) || !strncmp(tname, "depthcube", 9), arrayed = strstr(tname, "_array") != 0;
+  int as_array = 0;
   SpvDim dim = !strncmp(tname, "texture3d", 9) ? SpvDim3D : cube ? SpvDimCube : SpvDim2D;
 
   int texel = !strncmp(tname, "texture_buffer", 14);
 
-  if (!strncmp(tname, "depth", 5) || !strncmp(tname, "texture1d", 9))
+  if (!strncmp(tname, "texture1d", 9))
     a2s_note(a, "texture type %s treated as 2D", tname);
 
   r->elem = lt && !strncmp(lt + 1, "uint", 4) ? 'u' : lt && !strncmp(lt + 1, "int", 3) ? 's' : 'f';
@@ -204,8 +209,9 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
   r->access = access;
   r->storage = (access & A2S_WRITE) != 0;
   // a cube read or written by texel is its faces as a 2D array: Vulkan fetches no texels from cube views
-  if (cube && (r->storage || used_by(p, "air.read_texture_cube"))) {
-    if (used_by(p, "air.sample_texture_cube"))
+  if (cube && (r->storage || used_by(p, "air.read_texture_cube") || used_by(p, "air.read_depth_cube"))) {
+    if (used_by(p, "air.sample_texture_cube") || used_by(p, "air.sample_depth_cube") ||
+        used_by(p, "air.sample_compare_depth_cube") || used_by(p, "air.gather_"))
       a2s_fail(a, "cube texture %u both sampled and read by texel", loc);
     as_array = 1, dim = SpvDim2D;
   }
@@ -217,7 +223,11 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
     r->texel = 1, r->dim = 1, r->arrayed = r->cube = 0, dim = SpvDimBuffer;
     spv_cap(&a->s, r->storage ? SpvCapabilityImageBuffer : SpvCapabilitySampledBuffer);
   }
-  it = spv_t_image_arrayed(&a->s, st, dim, r->arrayed, r->storage ? 2 : 1, SpvImageFormatUnknown);
+  // atomics need the image's format: Metal allows them on R32Uint and R32Sint
+  it = spv_t_image_arrayed(&a->s, st, dim, r->arrayed, r->storage ? 2 : 1,
+                           !used_by(p, "air.atomic.texture_") ? SpvImageFormatUnknown
+                           : r->elem == 's'                   ? SpvImageFormatR32i
+                                                              : SpvImageFormatR32ui);
   r->levels = r->storage && !texel && writes_levels(p) ? A2S_LEVELS : 0;
   var = spv_var(&a->s,
                 spv_t_ptr(&a->s, SpvStorageClassUniformConstant,
