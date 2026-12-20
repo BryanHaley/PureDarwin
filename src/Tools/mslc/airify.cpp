@@ -254,6 +254,9 @@ static MDNode *output_md(LLVMContext &c, const std::string &stage, const std::ve
     md.s("air.vertex_output").s(x);
   else if (stage == "vertex" && (a.empty() || (a.size() == 1 && a[0].empty())) && !name.empty())
     md.s("air.vertex_output").s(generated_name(lt, tname, name));
+  // a vertex function returning a bare float4 returns its position
+  else if (stage == "vertex" && (a.empty() || (a.size() == 1 && a[0].empty())) && name.empty())
+    md.s("air.position");
   else if (has(a, "position"))
     md.s("air.position");
   else if (has(a, "point_size"))
