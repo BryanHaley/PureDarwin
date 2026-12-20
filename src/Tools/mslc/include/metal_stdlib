@@ -687,6 +687,15 @@ PD_LANE_ALL(PD_LANE2, simd_shuffle)
 PD_LANE_ALL(PD_LANE2, simd_shuffle_xor)
 PD_LANE_ALL(PD_LANE2, simd_shuffle_up)
 PD_LANE_ALL(PD_LANE2, simd_shuffle_down)
+// rotates from simd_shuffle: lane and width are counted over the active lanes, which is all of them in uniform code
+template <class T> inline T simd_shuffle_rotate_down(T x, ushort delta) {
+  uint w = simd_sum(1u);
+  return simd_shuffle(x, (simd_prefix_exclusive_sum(1u) + delta) % w);
+}
+template <class T> inline T simd_shuffle_rotate_up(T x, ushort delta) {
+  uint w = simd_sum(1u);
+  return simd_shuffle(x, (simd_prefix_exclusive_sum(1u) + w - delta % w) % w);
+}
 PD_LANE_ALL(PD_LANE2, quad_broadcast)
 PD_LANE_ALL(PD_LANE2, quad_shuffle)
 PD_LANE_ALL(PD_LANE2, quad_shuffle_xor)
