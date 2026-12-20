@@ -114,6 +114,9 @@ template <class T> struct remove_const<const T> { typedef T type; };
 template <class T> struct remove_volatile { typedef T type; };
 template <class T> struct remove_volatile<volatile T> { typedef T type; };
 template <class T> struct remove_cv { typedef typename remove_volatile<typename remove_const<T>::type>::type type; };
+template <class T> T &&declval();
+// Apple's attribute that an argument is a constant expression
+#define METAL_CONST_ARG(x)
 template <class T> using remove_cv_t = typename remove_cv<T>::type;
 template <class A, class B> constexpr bool is_same_v = is_same<A, B>::value;
 template <class T> struct is_vector : integral_constant<bool, (__pd_info<T>::lanes > 0)> {};
@@ -441,6 +444,10 @@ template <class V> inline V reflect(V i, V n) {
 template <class V> inline V faceforward(V n, V i, V nref) {
   return dot(nref, i) < 0 ? n : -n;
 }
+template <class V, class E> inline V refract(V i, V n, E eta) {
+  E d = dot(n, i), k = 1 - eta * eta * (1 - d * d);
+  return k < 0 ? V(0) : eta * i - (eta * d + sqrt(k)) * n;
+}
 namespace fast {
 using metal::cross;
 using metal::distance;
@@ -726,7 +733,14 @@ inline simd_vote simd_active_threads_mask() {
 }
 
 // atomics: air.atomic.<global|local>.<op>.<s|u>.i32(ptr, value, order, scope, volatile)
-enum memory_order { memory_order_relaxed = 0 };
+enum memory_order {
+  memory_order_relaxed = 0,
+  memory_order_acquire = 2,
+  memory_order_release = 3,
+  memory_order_acq_rel = 4,
+  memory_order_seq_cst = 5
+};
+enum thread_scope { thread_scope_thread = 0, thread_scope_simdgroup = 4, thread_scope_threadgroup = 1, thread_scope_device = 2 };
 // atomic_int and atomic_uint are clang's OpenCL _Atomic types, same layout
 
 #define PD_ATOMIC(fn, op)                                                                                               \
@@ -757,9 +771,34 @@ PD_ATOMIC(fetch_max, "max")
 PD_ATOMIC(fetch_and, "and")
 PD_ATOMIC(fetch_or, "or")
 PD_ATOMIC(fetch_xor, "xor")
+PD_ATOMIC(exchange, "xchg")
+
+#define PD_ATOMIC_LS(A, as, q, T, s, sc)                                                                              \
+  __attribute__((nothrow)) T __pd_atomic_##q##_load_##s(as T *, int, int, bool) __asm__("air.atomic." A ".load." #s ".i32"); \
+  __attribute__((nothrow)) void __pd_atomic_##q##_store_##s(as T *, T, int, int, bool) __asm__(                       \
+      "air.atomic." A ".store." #s ".i32");                                                                         \
+  __attribute__((nothrow)) bool __pd_atomic_##q##_cmpxchg_##s(as T *, thread T *, T, int, int, int, bool) __asm__(    \
+      "air.atomic." A ".cmpxchg." #s ".i32");                                                                       \
+  inline T atomic_load_explicit(as atomic_##T *a, memory_order o) {                                                 \
+    return __pd_atomic_##q##_load_##s((as T *)a, o, sc, true);                                                      \
+  }                                                                                                                 \
+  inline void atomic_store_explicit(as atomic_##T *a, T v, memory_order o) {                                        \
+    __pd_atomic_##q##_store_##s((as T *)a, v, o, sc, true);                                                         \
+  }                                                                                                                 \
+  inline bool atomic_compare_exchange_weak_explicit(as atomic_##T *a, thread T *e, T v, memory_order o,             \
+                                                    memory_order f) {                                               \
+    return __pd_atomic_##q##_cmpxchg_##s((as T *)a, e, v, o, f, sc, true);                                          \
+  }
+PD_ATOMIC_LS("global", __global, g, uint, u, 2)
+PD_ATOMIC_LS("global", __global, g, int, s, 2)
+PD_ATOMIC_LS("local", __local, l, uint, u, 1)
+PD_ATOMIC_LS("local", __local, l, int, s, 1)
 
 // textures and samplers: opaque handles in device (textures) and constant (samplers) memory
 enum class access { sample, read, write, read_write };
+// coherent(device) and memory_coherence_device: memory here is coherent across the device already
+#define coherent(x)
+enum memory_coherence { memory_coherence_threadgroup, memory_coherence_device };
 struct _texture_2d_t;
 struct _sampler_t;
 
@@ -871,6 +910,23 @@ struct min_lod_clamp {
 };
 
 // calls named pd.sret.air.* return AIR's { texel, i8 } pair: airify restores the pair
+enum class component { x, y, z, w };
+
+// calculate_clamped_lod and calculate_unclamped_lod: the level a sample at c would take
+#define PD_LOD(H, t, C)                                                                                             \
+  __attribute__((pure, convergent, nothrow)) float __pd_clod_##t(__global H *, __constant _sampler_t *, C) __asm__(   \
+      "air.calculate_clamped_lod_" #t);                                                                             \
+  __attribute__((pure, convergent, nothrow)) float __pd_ulod_##t(__global H *, __constant _sampler_t *, C) __asm__(   \
+      "air.calculate_unclamped_lod_" #t);
+#define PD_LOD_FNS(t, C)                                                                                            \
+  float calculate_clamped_lod(sampler s, C c) const {                                                               \
+    return __pd_clod_##t(__h, __pd_smp(s), c);                                                                      \
+  }                                                                                                                 \
+  float calculate_unclamped_lod(sampler s, C c) const {                                                             \
+    return __pd_ulod_##t(__h, __pd_smp(s), c);                                                                      \
+  }
+
+
 template <class T> struct __pd_tex2d;
 #define PD_TEX2D(T, t)                                                                                              \
   __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_2d_##T(__global _texture_2d_t *,                    \
@@ -881,6 +937,9 @@ template <class T> struct __pd_tex2d;
       "pd.sret.air.read_texture_2d." t);                                                                          \
   __attribute__((nothrow)) void __pd_write_2d_##T(__global _texture_2d_t *, uint2, vec<T, 4>, uint, int) __asm__(      \
       "air.write_texture_2d." t);                                                                         \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_gather_2d_##T(__global _texture_2d_t *,                    \
+                                                                      __constant _sampler_t *, float2, bool, int2, \
+                                                                      int) __asm__("pd.sret.air.gather_texture_2d." t); \
   template <> struct __pd_tex2d<T> {                                                                                \
     static vec<T, 4> sample(__global _texture_2d_t *h, __constant _sampler_t *s, float2 c, int2 off, bool lod,     \
                             float v) {                                                                              \
@@ -891,6 +950,9 @@ template <class T> struct __pd_tex2d;
     }                                                                                                               \
     static void write(__global _texture_2d_t *h, uint2 c, vec<T, 4> v, uint lod, int a) {                          \
       __pd_write_2d_##T(h, c, v, lod, a);                                                                           \
+    }                                                                                                               \
+    static vec<T, 4> gather(__global _texture_2d_t *h, __constant _sampler_t *s, float2 c, int2 off, int k) {      \
+      return __pd_gather_2d_##T(h, s, c, true, off, k);                                                             \
     }                                                                                                               \
   };
 
@@ -919,9 +981,103 @@ PD_TEX2D(uint, "u.v4i32")
 
 __attribute__((pure, nothrow)) uint __pd_width_2d(__global _texture_2d_t *, uint) __asm__("air.get_width_texture_2d");
 __attribute__((pure, nothrow)) uint __pd_height_2d(__global _texture_2d_t *, uint) __asm__("air.get_height_texture_2d");
+__attribute__((pure, nothrow)) uint __pd_levels_2d(__global _texture_2d_t *) __asm__("air.get_num_mip_levels_texture_2d");
 
-template <class T, access A = access::sample> struct texture2d {
+PD_LOD(_texture_2d_t, texture_2d, float2)
+
+__attribute__((nothrow)) uint __pd_ta_2d_add(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.add.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_sub(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.sub.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_min(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.min.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_max(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.max.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_and(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.and.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_or(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.or.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_xor(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.xor.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_xchg(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.xchg.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_load_u(__global _texture_2d_t *, uint2, int, int) __asm__(
+    "air.atomic.texture_2d.load.u.i32");
+__attribute__((nothrow)) void __pd_ta_2d_store(__global _texture_2d_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d.store.u.i32");
+__attribute__((nothrow)) bool __pd_ta_2d_cmpxchg(__global _texture_2d_t *, uint2, thread uint *, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d.cmpxchg.u.i32");
+__attribute__((nothrow)) int __pd_ta_2d_add(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.add.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_sub(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.sub.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_min(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.min.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_max(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.max.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_and(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.and.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_or(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.or.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_xor(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.xor.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_xchg(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.xchg.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_load_s(__global _texture_2d_t *, uint2, int, int) __asm__(
+    "air.atomic.texture_2d.load.s.i32");
+__attribute__((nothrow)) void __pd_ta_2d_store(__global _texture_2d_t *, uint2, int, int, int) __asm__(
+    "air.atomic.texture_2d.store.s.i32");
+__attribute__((nothrow)) bool __pd_ta_2d_cmpxchg(__global _texture_2d_t *, uint2, thread int *, int, int, int, int) __asm__(
+    "air.atomic.texture_2d.cmpxchg.s.i32");
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct texture2d {
   __global _texture_2d_t *__h;
+
+  vec<T, 4> atomic_fetch_add(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_add(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_sub(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_sub(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_min(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_min(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_max(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_max(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_and(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_and(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_or(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_or(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_xor(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_xor(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_exchange(uint2 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_xchg(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_load(uint2 c, memory_order o = memory_order_relaxed) const {
+    if constexpr (is_same<T, int>::value)
+      return vec<T, 4>(__pd_ta_2d_load_s(__h, c, (int)o, 2));
+    else
+      return vec<T, 4>(__pd_ta_2d_load_u(__h, c, (int)o, 2));
+  }
+  void atomic_store(vec<T, 4> v, uint2 c, memory_order o = memory_order_relaxed) const {
+    __pd_ta_2d_store(__h, c, v.x, (int)o, 2);
+  }
+  bool atomic_compare_exchange_weak(uint2 c, thread vec<T, 4> *e, vec<T, 4> v, memory_order o = memory_order_relaxed,
+                                     memory_order f = memory_order_relaxed) const {
+    T x = e->x;
+    bool ok = __pd_ta_2d_cmpxchg(__h, c, &x, v.x, (int)o, (int)f, 2);
+    *e = vec<T, 4>(x);
+    return ok;
+  }
+  // accesses of one thread to a texel are already in order here
+  void fence() const {
+  }
+
+  PD_LOD_FNS(texture_2d, float2)
 
   vec<T, 4> sample(sampler s, float2 c, int2 off = (int2)0) const {
     return __pd_tex2d<T>::sample(__h, __pd_smp(s), c, off, false, 0.0f);
@@ -955,6 +1111,12 @@ template <class T, access A = access::sample> struct texture2d {
   }
   uint get_height(uint lod = 0) const {
     return __pd_height_2d(__h, lod);
+  }
+  vec<T, 4> gather(sampler s, float2 c, int2 off = (int2)0, component k = component::x) const {
+    return __pd_tex2d<T>::gather(__h, __pd_smp(s), c, off, (int)k);
+  }
+  uint get_num_mip_levels() const {
+    return __pd_levels_2d(__h);
   }
 };
 
@@ -994,9 +1156,104 @@ __attribute__((pure, nothrow)) uint __pd_height_2da(__global _texture_2d_array_t
     "air.get_height_texture_2d_array");
 __attribute__((pure, nothrow)) uint __pd_size_2da(__global _texture_2d_array_t *) __asm__(
     "air.get_array_size_texture_2d_array");
+__attribute__((pure, nothrow)) uint __pd_levels_2da(__global _texture_2d_array_t *) __asm__(
+    "air.get_num_mip_levels_texture_2d_array");
 
-template <class T, access A = access::sample> struct texture2d_array {
+PD_LOD(_texture_2d_array_t, texture_2d_array, float2)
+
+__attribute__((nothrow)) uint __pd_ta_2d_array_add(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.add.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_sub(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.sub.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_min(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.min.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_max(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.max.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_and(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.and.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_or(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.or.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_xor(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.xor.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_xchg(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.xchg.u.i32");
+__attribute__((nothrow)) uint __pd_ta_2d_array_load_u(__global _texture_2d_array_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.load.u.i32");
+__attribute__((nothrow)) void __pd_ta_2d_array_store(__global _texture_2d_array_t *, uint2, uint, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.store.u.i32");
+__attribute__((nothrow)) bool __pd_ta_2d_array_cmpxchg(__global _texture_2d_array_t *, uint2, uint, thread uint *, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.cmpxchg.u.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_add(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.add.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_sub(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.sub.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_min(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.min.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_max(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.max.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_and(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.and.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_or(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.or.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_xor(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.xor.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_xchg(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.xchg.s.i32");
+__attribute__((nothrow)) int __pd_ta_2d_array_load_s(__global _texture_2d_array_t *, uint2, uint, int, int) __asm__(
+    "air.atomic.texture_2d_array.load.s.i32");
+__attribute__((nothrow)) void __pd_ta_2d_array_store(__global _texture_2d_array_t *, uint2, uint, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.store.s.i32");
+__attribute__((nothrow)) bool __pd_ta_2d_array_cmpxchg(__global _texture_2d_array_t *, uint2, uint, thread int *, int, int, int, int) __asm__(
+    "air.atomic.texture_2d_array.cmpxchg.s.i32");
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct texture2d_array {
   __global _texture_2d_array_t *__h;
+
+  vec<T, 4> atomic_fetch_add(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_add(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_sub(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_sub(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_min(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_min(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_max(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_max(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_and(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_and(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_or(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_or(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_xor(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_xor(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_exchange(uint2 c, uint i, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_2d_array_xchg(__h, c, i, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_load(uint2 c, uint i, memory_order o = memory_order_relaxed) const {
+    if constexpr (is_same<T, int>::value)
+      return vec<T, 4>(__pd_ta_2d_array_load_s(__h, c, i, (int)o, 2));
+    else
+      return vec<T, 4>(__pd_ta_2d_array_load_u(__h, c, i, (int)o, 2));
+  }
+  void atomic_store(vec<T, 4> v, uint2 c, uint i, memory_order o = memory_order_relaxed) const {
+    __pd_ta_2d_array_store(__h, c, i, v.x, (int)o, 2);
+  }
+  bool atomic_compare_exchange_weak(uint2 c, uint i, thread vec<T, 4> *e, vec<T, 4> v, memory_order o = memory_order_relaxed,
+                                     memory_order f = memory_order_relaxed) const {
+    T x = e->x;
+    bool ok = __pd_ta_2d_array_cmpxchg(__h, c, i, &x, v.x, (int)o, (int)f, 2);
+    *e = vec<T, 4>(x);
+    return ok;
+  }
+  // accesses of one thread to a texel are already in order here
+  void fence() const {
+  }
+
+  PD_LOD_FNS(texture_2d_array, float2)
 
   vec<T, 4> sample(sampler s, float2 c, uint i, int2 off = (int2)0) const {
     return __pd_tex2da<T>::sample(__h, __pd_smp(s), c, i, off, false, 0.0f);
@@ -1024,6 +1281,9 @@ template <class T, access A = access::sample> struct texture2d_array {
   }
   uint get_array_size() const {
     return __pd_size_2da(__h);
+  }
+  uint get_num_mip_levels() const {
+    return __pd_levels_2da(__h);
   }
 };
 
@@ -1061,9 +1321,15 @@ __attribute__((pure, nothrow)) uint __pd_width_cube(__global _texture_cube_t *, 
     "air.get_width_texture_cube");
 __attribute__((pure, nothrow)) uint __pd_height_cube(__global _texture_cube_t *, uint) __asm__(
     "air.get_height_texture_cube");
+__attribute__((pure, nothrow)) uint __pd_levels_cube(__global _texture_cube_t *) __asm__(
+    "air.get_num_mip_levels_texture_cube");
 
-template <class T, access A = access::sample> struct texturecube {
+PD_LOD(_texture_cube_t, texture_cube, float3)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct texturecube {
   __global _texture_cube_t *__h;
+
+  PD_LOD_FNS(texture_cube, float3)
 
   vec<T, 4> sample(sampler s, float3 c) const {
     return __pd_texc<T>::sample(__h, __pd_smp(s), c, false, 0.0f);
@@ -1092,6 +1358,90 @@ template <class T, access A = access::sample> struct texturecube {
   uint get_height(uint lod = 0) const {
     return __pd_height_cube(__h, lod);
   }
+  uint get_num_mip_levels() const {
+    return __pd_levels_cube(__h);
+  }
+};
+
+// cube array textures: the slice follows the coordinate when sampling, the face then the slice when reading by texel
+struct _texture_cube_array_t;
+template <class T> struct __pd_texca;
+#define PD_TEXCA(T, t)                                                                                              \
+  __attribute__((pure, convergent, nothrow)) vec<T, 4> __pd_sample_ca_##T(__global _texture_cube_array_t *,           \
+                                                                      __constant _sampler_t *, float3, uint, bool, \
+                                                                      float, float, int) __asm__(                  \
+      "pd.sret.air.sample_texture_cube_array." t);                                                                \
+  __attribute__((pure, nothrow)) vec<T, 4> __pd_read_ca_##T(__global _texture_cube_array_t *, uint2, uint, uint, uint,  \
+                                                            int) __asm__("pd.sret.air.read_texture_cube_array." t); \
+  __attribute__((nothrow)) void __pd_write_ca_##T(__global _texture_cube_array_t *, uint2, uint, uint, vec<T, 4>, uint, \
+                                                  int) __asm__("air.write_texture_cube_array." t);                 \
+  template <> struct __pd_texca<T> {                                                                                \
+    static vec<T, 4> sample(__global _texture_cube_array_t *h, __constant _sampler_t *s, float3 c, uint i, bool lod, \
+                            float v) {                                                                              \
+      return __pd_sample_ca_##T(h, s, c, i, lod, v, 0.0f, 0);                                                       \
+    }                                                                                                               \
+    static vec<T, 4> read(__global _texture_cube_array_t *h, uint2 c, uint face, uint i, uint lod, int a) {        \
+      return __pd_read_ca_##T(h, c, face, i, lod, a);                                                               \
+    }                                                                                                               \
+    static void write(__global _texture_cube_array_t *h, uint2 c, uint face, uint i, vec<T, 4> v, uint lod, int a) { \
+      __pd_write_ca_##T(h, c, face, i, v, lod, a);                                                                  \
+    }                                                                                                               \
+  };
+
+PD_TEXCA(float, "v4f32")
+PD_TEXCA(half, "v4f16")
+PD_TEXCA(int, "s.v4i32")
+PD_TEXCA(uint, "u.v4i32")
+
+__attribute__((pure, nothrow)) uint __pd_width_ca(__global _texture_cube_array_t *, uint) __asm__(
+    "air.get_width_texture_cube_array");
+__attribute__((pure, nothrow)) uint __pd_height_ca(__global _texture_cube_array_t *, uint) __asm__(
+    "air.get_height_texture_cube_array");
+__attribute__((pure, nothrow)) uint __pd_size_ca(__global _texture_cube_array_t *) __asm__(
+    "air.get_array_size_texture_cube_array");
+__attribute__((pure, nothrow)) uint __pd_levels_ca(__global _texture_cube_array_t *) __asm__(
+    "air.get_num_mip_levels_texture_cube_array");
+
+PD_LOD(_texture_cube_array_t, texture_cube_array, float3)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct texturecube_array {
+  __global _texture_cube_array_t *__h;
+
+  PD_LOD_FNS(texture_cube_array, float3)
+
+  vec<T, 4> sample(sampler s, float3 c, uint i) const {
+    return __pd_texca<T>::sample(__h, __pd_smp(s), c, i, false, 0.0f);
+  }
+  vec<T, 4> sample(sampler s, float3 c, uint i, level l) const {
+    return __pd_texca<T>::sample(__h, __pd_smp(s), c, i, true, l.lod);
+  }
+  vec<T, 4> sample(sampler s, float3 c, uint i, bias b) const {
+    return __pd_texca<T>::sample(__h, __pd_smp(s), c, i, false, b.value);
+  }
+  vec<T, 4> read(uint2 c, uint face, uint i, uint lod = 0) const {
+    return __pd_texca<T>::read(__h, c, face, i, lod, (int)A);
+  }
+  vec<T, 4> read(ushort2 c, ushort face, ushort i, ushort lod = 0) const {
+    return __pd_texca<T>::read(__h, __builtin_convertvector(c, uint2), face, i, lod, (int)A);
+  }
+  void write(vec<T, 4> v, uint2 c, uint face, uint i, uint lod = 0) const {
+    __pd_texca<T>::write(__h, c, face, i, v, lod, (int)A);
+  }
+  void write(vec<T, 4> v, ushort2 c, ushort face, ushort i, ushort lod = 0) const {
+    __pd_texca<T>::write(__h, __builtin_convertvector(c, uint2), face, i, v, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_ca(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_ca(__h, lod);
+  }
+  uint get_array_size() const {
+    return __pd_size_ca(__h);
+  }
+  uint get_num_mip_levels() const {
+    return __pd_levels_ca(__h);
+  }
 };
 
 // texel buffers in Apple's shapes: read (index, access), write (index, colour, access), get_width
@@ -1119,7 +1469,7 @@ PD_TEXB(uint, "u.v4i32")
 __attribute__((pure, nothrow)) uint __pd_width_buf(__global _texture_buffer_t *) __asm__(
     "air.get_width_texture_buffer_1d");
 
-template <class T, access A = access::read> struct texture_buffer {
+template <class T, access A = access::read, memory_coherence __MC = memory_coherence_threadgroup> struct texture_buffer {
   __global _texture_buffer_t *__h;
 
   vec<T, 4> read(uint c) const {
@@ -1170,7 +1520,7 @@ __attribute__((pure, nothrow)) uint __pd_samples_2dmsa(__global _texture_2d_ms_a
 __attribute__((pure, nothrow)) uint __pd_layers_2dmsa(__global _texture_2d_ms_array_t *) __asm__(
     "air.get_array_size_texture_2d_ms_array");
 
-template <class T, access A = access::read> struct texture2d_ms {
+template <class T, access A = access::read, memory_coherence __MC = memory_coherence_threadgroup> struct texture2d_ms {
   __global _texture_2d_ms_t *__h;
 
   vec<T, 4> read(uint2 c, uint smp) const {
@@ -1190,7 +1540,7 @@ template <class T, access A = access::read> struct texture2d_ms {
   }
 };
 
-template <class T, access A = access::read> struct texture2d_ms_array {
+template <class T, access A = access::read, memory_coherence __MC = memory_coherence_threadgroup> struct texture2d_ms_array {
   __global _texture_2d_ms_array_t *__h;
 
   vec<T, 4> read(uint2 c, uint i, uint smp) const {
@@ -1394,11 +1744,105 @@ PD_TEX3(uint, "u.v4i32")
 __attribute__((pure, nothrow)) uint __pd_width_3d(__global _texture_3d_t *, uint) __asm__("air.get_width_texture_3d");
 __attribute__((pure, nothrow)) uint __pd_height_3d(__global _texture_3d_t *, uint) __asm__("air.get_height_texture_3d");
 __attribute__((pure, nothrow)) uint __pd_depth_3d(__global _texture_3d_t *, uint) __asm__("air.get_depth_texture_3d");
+__attribute__((pure, nothrow)) uint __pd_levels_3d(__global _texture_3d_t *) __asm__("air.get_num_mip_levels_texture_3d");
 __attribute__((pure, nothrow)) uint __pd_width_cube(__global _texture_cube_t *, uint) __asm__(
     "air.get_width_texture_cube");
 
-template <class T, access A = access::sample> struct texture3d {
+PD_LOD(_texture_3d_t, texture_3d, float3)
+
+__attribute__((nothrow)) uint __pd_ta_3d_add(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.add.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_sub(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.sub.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_min(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.min.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_max(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.max.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_and(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.and.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_or(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.or.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_xor(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.xor.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_xchg(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.xchg.u.i32");
+__attribute__((nothrow)) uint __pd_ta_3d_load_u(__global _texture_3d_t *, uint3, int, int) __asm__(
+    "air.atomic.texture_3d.load.u.i32");
+__attribute__((nothrow)) void __pd_ta_3d_store(__global _texture_3d_t *, uint3, uint, int, int) __asm__(
+    "air.atomic.texture_3d.store.u.i32");
+__attribute__((nothrow)) bool __pd_ta_3d_cmpxchg(__global _texture_3d_t *, uint3, thread uint *, uint, int, int, int) __asm__(
+    "air.atomic.texture_3d.cmpxchg.u.i32");
+__attribute__((nothrow)) int __pd_ta_3d_add(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.add.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_sub(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.sub.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_min(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.min.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_max(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.max.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_and(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.and.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_or(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.or.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_xor(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.xor.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_xchg(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.xchg.s.i32");
+__attribute__((nothrow)) int __pd_ta_3d_load_s(__global _texture_3d_t *, uint3, int, int) __asm__(
+    "air.atomic.texture_3d.load.s.i32");
+__attribute__((nothrow)) void __pd_ta_3d_store(__global _texture_3d_t *, uint3, int, int, int) __asm__(
+    "air.atomic.texture_3d.store.s.i32");
+__attribute__((nothrow)) bool __pd_ta_3d_cmpxchg(__global _texture_3d_t *, uint3, thread int *, int, int, int, int) __asm__(
+    "air.atomic.texture_3d.cmpxchg.s.i32");
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct texture3d {
   __global _texture_3d_t *__h;
+
+  vec<T, 4> atomic_fetch_add(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_add(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_sub(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_sub(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_min(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_min(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_max(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_max(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_and(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_and(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_or(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_or(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_fetch_xor(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_xor(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_exchange(uint3 c, T v, memory_order o = memory_order_relaxed) const {
+    return vec<T, 4>(__pd_ta_3d_xchg(__h, c, v, (int)o, 2));
+  }
+  vec<T, 4> atomic_load(uint3 c, memory_order o = memory_order_relaxed) const {
+    if constexpr (is_same<T, int>::value)
+      return vec<T, 4>(__pd_ta_3d_load_s(__h, c, (int)o, 2));
+    else
+      return vec<T, 4>(__pd_ta_3d_load_u(__h, c, (int)o, 2));
+  }
+  void atomic_store(vec<T, 4> v, uint3 c, memory_order o = memory_order_relaxed) const {
+    __pd_ta_3d_store(__h, c, v.x, (int)o, 2);
+  }
+  bool atomic_compare_exchange_weak(uint3 c, thread vec<T, 4> *e, vec<T, 4> v, memory_order o = memory_order_relaxed,
+                                     memory_order f = memory_order_relaxed) const {
+    T x = e->x;
+    bool ok = __pd_ta_3d_cmpxchg(__h, c, &x, v.x, (int)o, (int)f, 2);
+    *e = vec<T, 4>(x);
+    return ok;
+  }
+  // accesses of one thread to a texel are already in order here
+  void fence() const {
+  }
+
+  PD_LOD_FNS(texture_3d, float3)
 
   vec<T, 4> sample(sampler s, float3 c, int3 off = (int3)0) const {
     return __pd_tex3<T>::sample(__h, __pd_smp(s), c, off, false, 0.0f);
@@ -1430,10 +1874,39 @@ template <class T, access A = access::sample> struct texture3d {
   uint get_depth(uint lod = 0) const {
     return __pd_depth_3d(__h, lod);
   }
+  uint get_num_mip_levels() const {
+    return __pd_levels_3d(__h);
+  }
 };
 
-// depth2d<float>, sample_compare takes what Apple's compiler passes it (with its i32 1 before the coordinate),
-// sample, read and the size queries follow the texture forms and are unchecked
+// depth textures. sample_compare takes what Apple's compiler passes it (an i32 1 before the coordinate);
+// sample, gather and read follow the texture forms, with the slice, face or sample after the coordinate
+struct _depth_cube_t;
+struct _depth_cube_array_t;
+struct _depth_2d_ms_t;
+struct _depth_2d_ms_array_t;
+
+#define PD_DEPTH_Q(H, t)                                                                                            \
+  __attribute__((pure, nothrow)) uint __pd_dw_##t(__global H *, uint) __asm__("air.get_width_depth_" #t);           \
+  __attribute__((pure, nothrow)) uint __pd_dh_##t(__global H *, uint) __asm__("air.get_height_depth_" #t);          \
+  __attribute__((pure, nothrow)) uint __pd_dl_##t(__global H *) __asm__("air.get_num_mip_levels_depth_" #t);
+
+PD_DEPTH_Q(_depth_2d_t, 2d)
+PD_DEPTH_Q(_depth_2d_array_t, 2d_array)
+PD_DEPTH_Q(_depth_cube_t, cube)
+PD_DEPTH_Q(_depth_cube_array_t, cube_array)
+
+#define PD_DEPTH_FNS(t)                                                                                             \
+  uint get_width(uint lod = 0) const {                                                                              \
+    return __pd_dw_##t(__h, lod);                                                                                   \
+  }                                                                                                                 \
+  uint get_height(uint lod = 0) const {                                                                             \
+    return __pd_dh_##t(__h, lod);                                                                                   \
+  }                                                                                                                 \
+  uint get_num_mip_levels() const {                                                                                 \
+    return __pd_dl_##t(__h);                                                                                        \
+  }
+
 __attribute__((pure, convergent, nothrow)) float __pd_sample_compare_d2d(__global _depth_2d_t *, __constant _sampler_t *,
                                                                      int, float2, float, bool, int2, bool, float,
                                                                      float, int) __asm__(
@@ -1441,62 +1914,367 @@ __attribute__((pure, convergent, nothrow)) float __pd_sample_compare_d2d(__globa
 __attribute__((pure, convergent, nothrow)) float __pd_sample_d2d(__global _depth_2d_t *, __constant _sampler_t *, float2,
                                                              bool, int2, bool, float, float, int) __asm__(
     "pd.sret.air.sample_depth_2d.f32");
+__attribute__((pure, nothrow)) float __pd_sample_d2dg(__global _depth_2d_t *, __constant _sampler_t *, float2, float2,
+                                                      float2, float, bool, int2, int) __asm__(
+    "pd.sret.air.sample_depth_2d_grad.f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_d2d(__global _depth_2d_t *, __constant _sampler_t *, float2,
+                                                              bool, int2, int) __asm__(
+    "pd.sret.air.gather_depth_2d.v4f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_compare_d2d(__global _depth_2d_t *, __constant _sampler_t *,
+                                                                      float2, float, bool, int2) __asm__(
+    "pd.sret.air.gather_compare_depth_2d.v4f32");
 __attribute__((pure, nothrow)) float __pd_read_d2d(__global _depth_2d_t *, uint2, uint, int) __asm__(
     "pd.sret.air.read_depth_2d.f32");
-__attribute__((pure, nothrow)) uint __pd_width_d2d(__global _depth_2d_t *, uint) __asm__("air.get_width_depth_2d");
-__attribute__((pure, nothrow)) uint __pd_height_d2d(__global _depth_2d_t *, uint) __asm__("air.get_height_depth_2d");
 
-template <class T, access A = access::sample> struct depth2d {
+PD_LOD(_depth_2d_t, depth_2d, float2)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct depth2d {
   __global _depth_2d_t *__h;
 
-  float sample_compare(sampler s, float2 c, float ref, int2 off = (int2)0) const {
+  PD_LOD_FNS(depth_2d, float2)
+
+  T sample_compare(sampler s, float2 c, float ref, int2 off = (int2)0) const {
     return __pd_sample_compare_d2d(__h, __pd_smp(s), 1, c, ref, true, off, false, 0.0f, 0.0f, 0);
   }
-  float sample_compare(sampler s, float2 c, float ref, level l, int2 off = (int2)0) const {
+  T sample_compare(sampler s, float2 c, float ref, level l, int2 off = (int2)0) const {
     return __pd_sample_compare_d2d(__h, __pd_smp(s), 1, c, ref, true, off, true, l.lod, 0.0f, 0);
   }
-  float sample(sampler s, float2 c, int2 off = (int2)0) const {
+  T sample_compare(sampler s, float2 c, float ref, bias b, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2d(__h, __pd_smp(s), 1, c, ref, true, off, false, b.value, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, int2 off = (int2)0) const {
     return __pd_sample_d2d(__h, __pd_smp(s), c, true, off, false, 0.0f, 0.0f, 0);
   }
-  float read(uint2 c, uint lod = 0) const {
+  T sample(sampler s, float2 c, level l, int2 off = (int2)0) const {
+    return __pd_sample_d2d(__h, __pd_smp(s), c, true, off, true, l.lod, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, bias b, int2 off = (int2)0) const {
+    return __pd_sample_d2d(__h, __pd_smp(s), c, true, off, false, b.value, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, gradient2d g, int2 off = (int2)0) const {
+    return __pd_sample_d2dg(__h, __pd_smp(s), c, g.dx, g.dy, 0.0f, true, off, 0);
+  }
+  vec<T, 4> gather(sampler s, float2 c, int2 off = (int2)0) const {
+    return __pd_gather_d2d(__h, __pd_smp(s), c, true, off, 0);
+  }
+  vec<T, 4> gather_compare(sampler s, float2 c, float ref, int2 off = (int2)0) const {
+    return __pd_gather_compare_d2d(__h, __pd_smp(s), c, ref, true, off);
+  }
+  T read(uint2 c, uint lod = 0) const {
     return __pd_read_d2d(__h, c, lod, (int)A);
   }
-  uint get_width(uint lod = 0) const {
-    return __pd_width_d2d(__h, lod);
+  T read(ushort2 c, ushort lod = 0) const {
+    return __pd_read_d2d(__h, __builtin_convertvector(c, uint2), lod, (int)A);
   }
-  uint get_height(uint lod = 0) const {
-    return __pd_height_d2d(__h, lod);
-  }
+  PD_DEPTH_FNS(2d)
 };
 
+__attribute__((pure, convergent, nothrow)) float __pd_sample_compare_d2da(__global _depth_2d_array_t *,
+                                                                      __constant _sampler_t *, int, float2, uint, float,
+                                                                      bool, int2, bool, float, float, int) __asm__(
+    "pd.sret.air.sample_compare_depth_2d_array.f32");
+__attribute__((pure, convergent, nothrow)) float __pd_sample_d2da(__global _depth_2d_array_t *, __constant _sampler_t *,
+                                                              float2, uint, bool, int2, bool, float, float, int) __asm__(
+    "pd.sret.air.sample_depth_2d_array.f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_d2da(__global _depth_2d_array_t *, __constant _sampler_t *,
+                                                               float2, uint, bool, int2, int) __asm__(
+    "pd.sret.air.gather_depth_2d_array.v4f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_compare_d2da(__global _depth_2d_array_t *,
+                                                                       __constant _sampler_t *, float2, uint, float,
+                                                                       bool, int2) __asm__(
+    "pd.sret.air.gather_compare_depth_2d_array.v4f32");
 __attribute__((pure, nothrow)) float __pd_read_d2da(__global _depth_2d_array_t *, uint2, uint, uint, int) __asm__(
     "pd.sret.air.read_depth_2d_array.f32");
-__attribute__((pure, nothrow)) uint __pd_width_d2da(__global _depth_2d_array_t *, uint) __asm__(
-    "air.get_width_depth_2d_array");
-__attribute__((pure, nothrow)) uint __pd_height_d2da(__global _depth_2d_array_t *, uint) __asm__(
-    "air.get_height_depth_2d_array");
 __attribute__((pure, nothrow)) uint __pd_layers_d2da(__global _depth_2d_array_t *) __asm__(
     "air.get_array_size_depth_2d_array");
 
-template <class T, access A = access::sample> struct depth2d_array {
+PD_LOD(_depth_2d_array_t, depth_2d_array, float2)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct depth2d_array {
   __global _depth_2d_array_t *__h;
 
-  float read(uint2 c, uint i, uint lod = 0) const {
+  PD_LOD_FNS(depth_2d_array, float2)
+
+  T sample_compare(sampler s, float2 c, uint i, float ref, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2da(__h, __pd_smp(s), 1, c, i, ref, true, off, false, 0.0f, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float2 c, uint i, float ref, level l, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2da(__h, __pd_smp(s), 1, c, i, ref, true, off, true, l.lod, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float2 c, uint i, float ref, bias b, int2 off = (int2)0) const {
+    return __pd_sample_compare_d2da(__h, __pd_smp(s), 1, c, i, ref, true, off, false, b.value, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, uint i, int2 off = (int2)0) const {
+    return __pd_sample_d2da(__h, __pd_smp(s), c, i, true, off, false, 0.0f, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, uint i, level l, int2 off = (int2)0) const {
+    return __pd_sample_d2da(__h, __pd_smp(s), c, i, true, off, true, l.lod, 0.0f, 0);
+  }
+  T sample(sampler s, float2 c, uint i, bias b, int2 off = (int2)0) const {
+    return __pd_sample_d2da(__h, __pd_smp(s), c, i, true, off, false, b.value, 0.0f, 0);
+  }
+  vec<T, 4> gather(sampler s, float2 c, uint i, int2 off = (int2)0) const {
+    return __pd_gather_d2da(__h, __pd_smp(s), c, i, true, off, 0);
+  }
+  vec<T, 4> gather_compare(sampler s, float2 c, uint i, float ref, int2 off = (int2)0) const {
+    return __pd_gather_compare_d2da(__h, __pd_smp(s), c, i, ref, true, off);
+  }
+  T read(uint2 c, uint i, uint lod = 0) const {
     return __pd_read_d2da(__h, c, i, lod, (int)A);
   }
-  float read(ushort2 c, uint i, uint lod = 0) const {
+  T read(ushort2 c, ushort i, ushort lod = 0) const {
     return __pd_read_d2da(__h, __builtin_convertvector(c, uint2), i, lod, (int)A);
-  }
-  uint get_width(uint lod = 0) const {
-    return __pd_width_d2da(__h, lod);
-  }
-  uint get_height(uint lod = 0) const {
-    return __pd_height_d2da(__h, lod);
   }
   uint get_array_size() const {
     return __pd_layers_d2da(__h);
   }
+  PD_DEPTH_FNS(2d_array)
 };
+
+__attribute__((pure, convergent, nothrow)) float __pd_sample_compare_dc(__global _depth_cube_t *, __constant _sampler_t *,
+                                                                    int, float3, float, bool, float, float, int) __asm__(
+    "pd.sret.air.sample_compare_depth_cube.f32");
+__attribute__((pure, convergent, nothrow)) float __pd_sample_dc(__global _depth_cube_t *, __constant _sampler_t *, float3,
+                                                            bool, float, float, int) __asm__(
+    "pd.sret.air.sample_depth_cube.f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_dc(__global _depth_cube_t *, __constant _sampler_t *, float3,
+                                                             int) __asm__("pd.sret.air.gather_depth_cube.v4f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_compare_dc(__global _depth_cube_t *, __constant _sampler_t *,
+                                                                     float3, float) __asm__(
+    "pd.sret.air.gather_compare_depth_cube.v4f32");
+__attribute__((pure, nothrow)) float __pd_read_dc(__global _depth_cube_t *, uint2, uint, uint, int) __asm__(
+    "pd.sret.air.read_depth_cube.f32");
+
+PD_LOD(_depth_cube_t, depth_cube, float3)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct depthcube {
+  __global _depth_cube_t *__h;
+
+  PD_LOD_FNS(depth_cube, float3)
+
+  T sample_compare(sampler s, float3 c, float ref) const {
+    return __pd_sample_compare_dc(__h, __pd_smp(s), 1, c, ref, false, 0.0f, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float3 c, float ref, level l) const {
+    return __pd_sample_compare_dc(__h, __pd_smp(s), 1, c, ref, true, l.lod, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float3 c, float ref, bias b) const {
+    return __pd_sample_compare_dc(__h, __pd_smp(s), 1, c, ref, false, b.value, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c) const {
+    return __pd_sample_dc(__h, __pd_smp(s), c, false, 0.0f, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c, level l) const {
+    return __pd_sample_dc(__h, __pd_smp(s), c, true, l.lod, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c, bias b) const {
+    return __pd_sample_dc(__h, __pd_smp(s), c, false, b.value, 0.0f, 0);
+  }
+  vec<T, 4> gather(sampler s, float3 c) const {
+    return __pd_gather_dc(__h, __pd_smp(s), c, 0);
+  }
+  vec<T, 4> gather_compare(sampler s, float3 c, float ref) const {
+    return __pd_gather_compare_dc(__h, __pd_smp(s), c, ref);
+  }
+  T read(uint2 c, uint face, uint lod = 0) const {
+    return __pd_read_dc(__h, c, face, lod, (int)A);
+  }
+  T read(ushort2 c, ushort face, ushort lod = 0) const {
+    return __pd_read_dc(__h, __builtin_convertvector(c, uint2), face, lod, (int)A);
+  }
+  PD_DEPTH_FNS(cube)
+};
+
+__attribute__((pure, convergent, nothrow)) float __pd_sample_compare_dca(__global _depth_cube_array_t *,
+                                                                     __constant _sampler_t *, int, float3, uint, float,
+                                                                     bool, float, float, int) __asm__(
+    "pd.sret.air.sample_compare_depth_cube_array.f32");
+__attribute__((pure, convergent, nothrow)) float __pd_sample_dca(__global _depth_cube_array_t *, __constant _sampler_t *,
+                                                             float3, uint, bool, float, float, int) __asm__(
+    "pd.sret.air.sample_depth_cube_array.f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_dca(__global _depth_cube_array_t *, __constant _sampler_t *,
+                                                              float3, uint, int) __asm__(
+    "pd.sret.air.gather_depth_cube_array.v4f32");
+__attribute__((pure, convergent, nothrow)) float4 __pd_gather_compare_dca(__global _depth_cube_array_t *,
+                                                                      __constant _sampler_t *, float3, uint,
+                                                                      float) __asm__(
+    "pd.sret.air.gather_compare_depth_cube_array.v4f32");
+__attribute__((pure, nothrow)) float __pd_read_dca(__global _depth_cube_array_t *, uint2, uint, uint, uint, int) __asm__(
+    "pd.sret.air.read_depth_cube_array.f32");
+__attribute__((pure, nothrow)) uint __pd_layers_dca(__global _depth_cube_array_t *) __asm__(
+    "air.get_array_size_depth_cube_array");
+
+PD_LOD(_depth_cube_array_t, depth_cube_array, float3)
+
+template <class T, access A = access::sample, memory_coherence __MC = memory_coherence_threadgroup> struct depthcube_array {
+  __global _depth_cube_array_t *__h;
+
+  PD_LOD_FNS(depth_cube_array, float3)
+
+  T sample_compare(sampler s, float3 c, uint i, float ref) const {
+    return __pd_sample_compare_dca(__h, __pd_smp(s), 1, c, i, ref, false, 0.0f, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float3 c, uint i, float ref, level l) const {
+    return __pd_sample_compare_dca(__h, __pd_smp(s), 1, c, i, ref, true, l.lod, 0.0f, 0);
+  }
+  T sample_compare(sampler s, float3 c, uint i, float ref, bias b) const {
+    return __pd_sample_compare_dca(__h, __pd_smp(s), 1, c, i, ref, false, b.value, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c, uint i) const {
+    return __pd_sample_dca(__h, __pd_smp(s), c, i, false, 0.0f, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c, uint i, level l) const {
+    return __pd_sample_dca(__h, __pd_smp(s), c, i, true, l.lod, 0.0f, 0);
+  }
+  T sample(sampler s, float3 c, uint i, bias b) const {
+    return __pd_sample_dca(__h, __pd_smp(s), c, i, false, b.value, 0.0f, 0);
+  }
+  vec<T, 4> gather(sampler s, float3 c, uint i) const {
+    return __pd_gather_dca(__h, __pd_smp(s), c, i, 0);
+  }
+  vec<T, 4> gather_compare(sampler s, float3 c, uint i, float ref) const {
+    return __pd_gather_compare_dca(__h, __pd_smp(s), c, i, ref);
+  }
+  T read(uint2 c, uint face, uint i, uint lod = 0) const {
+    return __pd_read_dca(__h, c, face, i, lod, (int)A);
+  }
+  T read(ushort2 c, ushort face, ushort i, ushort lod = 0) const {
+    return __pd_read_dca(__h, __builtin_convertvector(c, uint2), face, i, lod, (int)A);
+  }
+  uint get_array_size() const {
+    return __pd_layers_dca(__h);
+  }
+  PD_DEPTH_FNS(cube_array)
+};
+
+__attribute__((pure, nothrow)) float __pd_read_d2dms(__global _depth_2d_ms_t *, uint2, uint, int) __asm__(
+    "pd.sret.air.read_depth_2d_ms.f32");
+__attribute__((pure, nothrow)) uint __pd_width_d2dms(__global _depth_2d_ms_t *) __asm__("air.get_width_depth_2d_ms");
+__attribute__((pure, nothrow)) uint __pd_height_d2dms(__global _depth_2d_ms_t *) __asm__("air.get_height_depth_2d_ms");
+__attribute__((pure, nothrow)) uint __pd_samples_d2dms(__global _depth_2d_ms_t *) __asm__(
+    "air.get_num_samples_depth_2d_ms");
+
+template <class T, access A = access::read, memory_coherence __MC = memory_coherence_threadgroup> struct depth2d_ms {
+  __global _depth_2d_ms_t *__h;
+
+  T read(uint2 c, uint smp) const {
+    return __pd_read_d2dms(__h, c, smp, (int)A);
+  }
+  T read(ushort2 c, ushort smp) const {
+    return __pd_read_d2dms(__h, __builtin_convertvector(c, uint2), smp, (int)A);
+  }
+  uint get_width() const {
+    return __pd_width_d2dms(__h);
+  }
+  uint get_height() const {
+    return __pd_height_d2dms(__h);
+  }
+  uint get_num_samples() const {
+    return __pd_samples_d2dms(__h);
+  }
+};
+
+__attribute__((pure, nothrow)) float __pd_read_d2dmsa(__global _depth_2d_ms_array_t *, uint2, uint, uint, int) __asm__(
+    "pd.sret.air.read_depth_2d_ms_array.f32");
+__attribute__((pure, nothrow)) uint __pd_width_d2dmsa(__global _depth_2d_ms_array_t *) __asm__(
+    "air.get_width_depth_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_height_d2dmsa(__global _depth_2d_ms_array_t *) __asm__(
+    "air.get_height_depth_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_samples_d2dmsa(__global _depth_2d_ms_array_t *) __asm__(
+    "air.get_num_samples_depth_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_layers_d2dmsa(__global _depth_2d_ms_array_t *) __asm__(
+    "air.get_array_size_depth_2d_ms_array");
+
+template <class T, access A = access::read, memory_coherence __MC = memory_coherence_threadgroup> struct depth2d_ms_array {
+  __global _depth_2d_ms_array_t *__h;
+
+  T read(uint2 c, uint i, uint smp) const {
+    return __pd_read_d2dmsa(__h, c, i, smp, (int)A);
+  }
+  T read(ushort2 c, ushort i, ushort smp) const {
+    return __pd_read_d2dmsa(__h, __builtin_convertvector(c, uint2), i, smp, (int)A);
+  }
+  uint get_width() const {
+    return __pd_width_d2dmsa(__h);
+  }
+  uint get_height() const {
+    return __pd_height_d2dmsa(__h);
+  }
+  uint get_num_samples() const {
+    return __pd_samples_d2dmsa(__h);
+  }
+  uint get_array_size() const {
+    return __pd_layers_d2dmsa(__h);
+  }
+};
+
+// ilogb: the unbiased exponent, as Apple's: INT_MIN for 0 and NaN, INT_MAX for infinity
+#define FP_ILOGB0 (-2147483647 - 1)
+#define FP_ILOGBNAN (-2147483647 - 1)
+inline int ilogb(float x) {
+  uint u = as_type<uint>(x) & 0x7fffffffu;
+  if (u == 0 || u > 0x7f800000u)
+    return FP_ILOGB0;
+  if (u == 0x7f800000u)
+    return 2147483647;
+  if (u < 0x00800000u)
+    return (int)(31 - clz(u)) - 149;
+  return (int)(u >> 23) - 127;
+}
+inline int ilogb(half x) {
+  return ilogb((float)x);
+}
+#define PD_ILOGB(V, I, N)                                                                                           \
+  inline I ilogb(V x) {                                                                                             \
+    I r;                                                                                                            \
+    for (int k = 0; k < N; k++)                                                                                     \
+      r[k] = ilogb(x[k]);                                                                                           \
+    return r;                                                                                                       \
+  }
+PD_ILOGB(float2, int2, 2)
+PD_ILOGB(float3, int3, 3)
+PD_ILOGB(float4, int4, 4)
+PD_ILOGB(half2, short2, 2)
+PD_ILOGB(half3, short3, 3)
+PD_ILOGB(half4, short4, 4)
+
+// numeric_limits for the scalar types
+template <class T> struct numeric_limits;
+#define PD_LIMITS_INT(T, lo, hi, d, sg)                                                                             \
+  template <> struct numeric_limits<T> {                                                                            \
+    static constexpr bool is_specialized = true, is_signed = sg, is_integer = true;                                 \
+    static constexpr int digits = d;                                                                                \
+    static constexpr T min() { return lo; }                                                                         \
+    static constexpr T lowest() { return lo; }                                                                      \
+    static constexpr T max() { return hi; }                                                                         \
+  };
+PD_LIMITS_INT(char, (char)-128, (char)127, 7, true)
+PD_LIMITS_INT(uchar, (uchar)0, (uchar)255, 8, false)
+PD_LIMITS_INT(short, (short)-32768, (short)32767, 15, true)
+PD_LIMITS_INT(ushort, (ushort)0, (ushort)65535, 16, false)
+PD_LIMITS_INT(int, -2147483647 - 1, 2147483647, 31, true)
+PD_LIMITS_INT(uint, 0u, 4294967295u, 32, false)
+PD_LIMITS_INT(long, -9223372036854775807l - 1, 9223372036854775807l, 63, true)
+PD_LIMITS_INT(ulong, 0ul, 18446744073709551615ul, 64, false)
+#define PD_LIMITS_FLOAT(T, U, mn, mx, eps, inf, nan, d)                                                             \
+  template <> struct numeric_limits<T> {                                                                            \
+    static constexpr bool is_specialized = true, is_signed = true, is_integer = false;                              \
+    static constexpr bool has_infinity = true, has_quiet_NaN = true;                                                \
+    static constexpr int digits = d;                                                                                \
+    static T min() { return as_type<T>((U)mn); }                                                                    \
+    static T max() { return as_type<T>((U)mx); }                                                                    \
+    static T lowest() { return -max(); }                                                                            \
+    static T epsilon() { return as_type<T>((U)eps); }                                                               \
+    static T infinity() { return as_type<T>((U)inf); }                                                              \
+    static T quiet_NaN() { return as_type<T>((U)nan); }                                                             \
+  };
+PD_LIMITS_FLOAT(float, uint, 0x00800000u, 0x7f7fffffu, 0x34000000u, 0x7f800000u, 0x7fc00000u, 24)
+PD_LIMITS_FLOAT(half, ushort, 0x0400u, 0x7bffu, 0x1400u, 0x7c00u, 0x7e00u, 11)
+
+// a pixel's sample positions: one sample, in the middle
+inline float2 get_sample_position(uint) {
+  return float2(0.5f);
+}
 
 struct MTLQuadTessellationFactorsHalf {
   ushort edgeTessellationFactor[4], insideTessellationFactor[2];
