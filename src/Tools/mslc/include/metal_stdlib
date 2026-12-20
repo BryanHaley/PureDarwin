@@ -1161,6 +1161,14 @@ __attribute__((pure, nothrow)) uint __pd_width_2dms(__global _texture_2d_ms_t *)
 __attribute__((pure, nothrow)) uint __pd_height_2dms(__global _texture_2d_ms_t *) __asm__("air.get_height_texture_2d_ms");
 __attribute__((pure, nothrow)) uint __pd_samples_2dms(__global _texture_2d_ms_t *) __asm__(
     "air.get_num_samples_texture_2d_ms");
+__attribute__((pure, nothrow)) uint __pd_width_2dmsa(__global _texture_2d_ms_array_t *) __asm__(
+    "air.get_width_texture_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_height_2dmsa(__global _texture_2d_ms_array_t *) __asm__(
+    "air.get_height_texture_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_samples_2dmsa(__global _texture_2d_ms_array_t *) __asm__(
+    "air.get_num_samples_texture_2d_ms_array");
+__attribute__((pure, nothrow)) uint __pd_layers_2dmsa(__global _texture_2d_ms_array_t *) __asm__(
+    "air.get_array_size_texture_2d_ms_array");
 
 template <class T, access A = access::read> struct texture2d_ms {
   __global _texture_2d_ms_t *__h;
@@ -1190,6 +1198,18 @@ template <class T, access A = access::read> struct texture2d_ms_array {
   }
   vec<T, 4> read(ushort2 c, uint i, uint smp) const {
     return __pd_tex2dms<T>::read(__h, __builtin_convertvector(c, uint2), i, smp, (int)A);
+  }
+  uint get_width() const {
+    return __pd_width_2dmsa(__h);
+  }
+  uint get_height() const {
+    return __pd_height_2dmsa(__h);
+  }
+  uint get_num_samples() const {
+    return __pd_samples_2dmsa(__h);
+  }
+  uint get_array_size() const {
+    return __pd_layers_2dmsa(__h);
   }
 };
 
@@ -1332,6 +1352,7 @@ inline half4 unpack_unorm4x8_srgb_to_half(uint p) {
 
 struct _texture_3d_t;
 struct _depth_2d_t;
+struct _depth_2d_array_t;
 
 // 3D textures, sample_texture_3d takes what Apple's compiler passes it, the 3D read, write and size
 // queries follow the 2D names and are unchecked against Apple's output
@@ -1445,6 +1466,35 @@ template <class T, access A = access::sample> struct depth2d {
   }
   uint get_height(uint lod = 0) const {
     return __pd_height_d2d(__h, lod);
+  }
+};
+
+__attribute__((pure, nothrow)) float __pd_read_d2da(__global _depth_2d_array_t *, uint2, uint, uint, int) __asm__(
+    "pd.sret.air.read_depth_2d_array.f32");
+__attribute__((pure, nothrow)) uint __pd_width_d2da(__global _depth_2d_array_t *, uint) __asm__(
+    "air.get_width_depth_2d_array");
+__attribute__((pure, nothrow)) uint __pd_height_d2da(__global _depth_2d_array_t *, uint) __asm__(
+    "air.get_height_depth_2d_array");
+__attribute__((pure, nothrow)) uint __pd_layers_d2da(__global _depth_2d_array_t *) __asm__(
+    "air.get_array_size_depth_2d_array");
+
+template <class T, access A = access::sample> struct depth2d_array {
+  __global _depth_2d_array_t *__h;
+
+  float read(uint2 c, uint i, uint lod = 0) const {
+    return __pd_read_d2da(__h, c, i, lod, (int)A);
+  }
+  float read(ushort2 c, uint i, uint lod = 0) const {
+    return __pd_read_d2da(__h, __builtin_convertvector(c, uint2), i, lod, (int)A);
+  }
+  uint get_width(uint lod = 0) const {
+    return __pd_width_d2da(__h, lod);
+  }
+  uint get_height(uint lod = 0) const {
+    return __pd_height_d2da(__h, lod);
+  }
+  uint get_array_size() const {
+    return __pd_layers_d2da(__h);
   }
 };
 
