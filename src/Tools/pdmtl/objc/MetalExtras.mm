@@ -1670,3 +1670,141 @@ NSData *PDMetalCompileViaService(NSString *source, NSDictionary *macros, NSStrin
   mach_port_deallocate(mach_task_self(), service);
   return result;
 }
+
+// features PD has no path for: sparse textures, mesh and tessellation drawing, occlusion counting, texture views and
+// sharing. Asked about, the answer is none; set or drawn, nothing happens
+@implementation MTLDeviceInternal (PDSparse)
+- (NSInteger)sparseTextureTier {
+  return 0;
+}
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type pixelFormat:(NSUInteger)format sampleCount:(NSUInteger)n {
+  (void)type, (void)format, (void)n;
+  return MTLSizeMake(0, 0, 0);
+}
+- (void)convertSparsePixelRegions:(const MTLRegion *)pixel
+                    toTileRegions:(MTLRegion *)tile
+                     withTileSize:(MTLSize)size
+                    alignmentMode:(NSUInteger)mode
+                       numRegions:(NSUInteger)n {
+  (void)pixel, (void)tile, (void)size, (void)mode, (void)n;
+}
+// Vulkan can't use memory it didn't allocate here
+- (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p
+                                   length:(NSUInteger)len
+                                  options:(NSUInteger)opts
+                              deallocator:(void (^)(void *, NSUInteger))dealloc {
+  (void)p, (void)len, (void)opts, (void)dealloc;
+  return nil;
+}
+@end
+
+@implementation MTLCommandBufferInternal (PDSparse)
+- (id)resourceStateCommandEncoder {
+  return nil;
+}
+@end
+
+@implementation MTLComputeCommandEncoderInternal (PDSparse)
+- (void)memoryBarrierWithScope:(NSUInteger)scope {
+  (void)scope;
+}
+- (void)setStageInRegion:(MTLRegion)region {
+  (void)region;
+}
+@end
+
+#define PD_IGNORED_STAGE(stage)                                                              \
+  -(void)set##stage##Buffer : (id)b offset : (NSUInteger)o atIndex : (NSUInteger)i {         \
+    (void)b, (void)o, (void)i;                                                               \
+  }                                                                                          \
+  -(void)set##stage##Bytes : (const void *)b length : (NSUInteger)l atIndex : (NSUInteger)i { \
+    (void)b, (void)l, (void)i;                                                               \
+  }                                                                                          \
+  -(void)set##stage##Texture : (id)t atIndex : (NSUInteger)i {                               \
+    (void)t, (void)i;                                                                        \
+  }                                                                                          \
+  -(void)set##stage##SamplerState : (id)s atIndex : (NSUInteger)i {                          \
+    (void)s, (void)i;                                                                        \
+  }
+
+@implementation MTLRenderCommandEncoderInternal (PDSparse)
+PD_IGNORED_STAGE(Object)
+PD_IGNORED_STAGE(Mesh)
+- (void)drawMeshThreadgroups:(MTLSize)groups
+    threadsPerObjectThreadgroup:(MTLSize)object
+      threadsPerMeshThreadgroup:(MTLSize)mesh {
+  (void)groups, (void)object, (void)mesh;
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id)buffer
+                          indirectBufferOffset:(NSUInteger)offset
+                   threadsPerObjectThreadgroup:(MTLSize)object
+                     threadsPerMeshThreadgroup:(MTLSize)mesh {
+  (void)buffer, (void)offset, (void)object, (void)mesh;
+}
+- (void)setTessellationFactorBuffer:(id)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)stride {
+  (void)buffer, (void)offset, (void)stride;
+}
+- (void)drawPatches:(NSUInteger)controlPoints
+               patchStart:(NSUInteger)start
+               patchCount:(NSUInteger)count
+         patchIndexBuffer:(id)indexBuffer
+   patchIndexBufferOffset:(NSUInteger)indexOffset
+            instanceCount:(NSUInteger)instances
+             baseInstance:(NSUInteger)baseInstance {
+  (void)controlPoints, (void)start, (void)count, (void)indexBuffer, (void)indexOffset, (void)instances,
+      (void)baseInstance;
+}
+- (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset {
+  (void)mode, (void)offset;
+}
+@end
+
+typedef struct {
+  uint64_t impl;
+} PDResourceID;
+
+// no bindless: an ID names the object, but shaders can't reach it through one
+@implementation MTLSamplerStateInternal (PDSparse)
+- (PDResourceID)gpuResourceID {
+  return (PDResourceID){(uint64_t)(uintptr_t)self};
+}
+@end
+
+@implementation MTLTextureInternal (PDSparse)
+- (BOOL)isSparse {
+  return NO;
+}
+- (NSUInteger)firstMipmapInTail {
+  return 0;
+}
+- (NSUInteger)tailSizeInBytes {
+  return 0;
+}
+- (NSInteger)compressionType {
+  return 0;
+}
+- (PDResourceID)gpuResourceID {
+  return (PDResourceID){(uint64_t)(uintptr_t)self};
+}
+- (id)rootResource {
+  return nil;
+}
+- (id)remoteStorageTexture {
+  return nil;
+}
+- (id)newRemoteTextureViewForDevice:(id)device {
+  (void)device;
+  return nil;
+}
+- (id)newSharedTextureHandle {
+  return nil;
+}
+- (id)newTextureViewWithDescriptor:(id)descriptor {
+  (void)descriptor;
+  return nil;
+}
+- (int)setOwnerWithIdentity:(unsigned int)identity {
+  (void)identity;
+  return 0;
+}
+@end
