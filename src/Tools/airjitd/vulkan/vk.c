@@ -6366,8 +6366,14 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   }
   // the pixels this draw can touch: its viewport, cut by the scissor and the target
   {
-    double x0 = q->viewport[0], y0 = q->viewport[1], x1 = x0 + q->viewport[2], y1 = y0 + q->viewport[3];
+    double x0 = q->viewport[0], y0 = q->viewport[1], x1 = x0 + q->viewport[2], y1 = y0 + q->viewport[3], t;
     uint32_t rx0, ry0, rx1, ry1;
+
+    // a negative width or height flips the viewport, it covers the same pixels
+    if (x1 < x0)
+      t = x0, x0 = x1, x1 = t;
+    if (y1 < y0)
+      t = y0, y0 = y1, y1 = t;
 
     if (x && (x->raster & (PD_RASTER_SET | PD_RASTER_SCISSOR)) == (PD_RASTER_SET | PD_RASTER_SCISSOR)) {
       x0 = x0 > x->scissor[0] ? x0 : x->scissor[0], y0 = y0 > x->scissor[1] ? y0 : x->scissor[1];
