@@ -149,7 +149,43 @@ diff -ruN a/src/Metal/MTLCommandBuffer.mm b/src/Metal/MTLCommandBuffer.mm
 diff -ruN a/src/Metal/MTLDevice.mm b/src/Metal/MTLDevice.mm
 --- a/src/Metal/MTLDevice.mm
 +++ b/src/Metal/MTLDevice.mm
-@@ -425,6 +425,18 @@
+@@ -411,10 +411,34 @@
+ 	return [[MTLComputePipelineStateInternal alloc] initWithState: pso device: self label: nil];
+ }
+ 
++// Indium runs a fragment function on every draw: one for pipelines without one, and one for pipelines that don't rasterize
++- (id<MTLFunction>)_builtinFragment: (NSString*)name
++{
++	static id<MTLLibrary> lib;
++	static dispatch_once_t once;
++	dispatch_once(&once, ^{
++		lib = [self newLibraryWithSource: @"#include <metal_stdlib>\nusing namespace metal;\n"
++		                                   "fragment float4 pd_no_fragment() { return float4(0); }\n"
++		                                   "fragment float4 pd_no_raster() { discard_fragment(); return float4(0); }\n"
++		                         options: nil
++		                           error: nil];
++	});
++	return [[lib newFunctionWithName: name] autorelease];
++}
++
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor: (MTLRenderPipelineDescriptor*)descriptor
+                                                              error: (NSError**)error
+ {
+-	auto pso = _device->newRenderPipelineState([descriptor asIndiumDescriptor]);
++	Indium::RenderPipelineDescriptor desc = [descriptor asIndiumDescriptor];
++	if (desc.vertexFunction && (!desc.fragmentFunction || !desc.rasterizationEnabled)) {
++		id<MTLFunction> f = [self _builtinFragment: desc.rasterizationEnabled ? @"pd_no_fragment" : @"pd_no_raster"];
++		if (f) {
++			desc.fragmentFunction = ((MTLFunctionInternal*)f).function;
++			for (auto& c: desc.colorAttachments)
++				c.writeMask = Indium::ColorWriteMask::None;
++		}
++	}
++	auto pso = _device->newRenderPipelineState(desc);
+ 	if (!pso) {
+ 		if (error) {
+ 			// TODO: better error and/or match what the official Metal method does
+@@ -425,6 +449,18 @@
  	return [[MTLRenderPipelineStateInternal alloc] initWithState: pso device: self label: descriptor.label];
  }
  
