@@ -296,3 +296,43 @@ diff -ruN a/src/Metal/MTLRenderPipeline.mm b/src/Metal/MTLRenderPipeline.mm
  @implementation MTLRenderPipelineColorAttachmentDescriptorArray
  
  #if DARLING_METAL_ENABLED
+diff -ruN a/src/Metal/MTLTexture.mm b/src/Metal/MTLTexture.mm
+--- a/src/Metal/MTLTexture.mm
++++ b/src/Metal/MTLTexture.mm
+@@ -8,6 +8,19 @@
+ #import <Metal/MTLPixelFormatInternal.h>
+ #import <Metal/MTLTypesInternal.h>
+ 
++// bytes per pixel of the uncompressed formats, 0 for the rest
++static size_t pixelSize(MTLPixelFormat f)
++{
++	switch ((NSUInteger)f) {
++	case 1 ... 14: case 253: return 1;                        // A8, R8, stencil 8
++	case 20 ... 45: case 250: return 2;                       // R16, RG8, 16-bit packed, depth 16
++	case 53 ... 94: case 252: case 255: case 554: case 555: return 4; // R32, RG16, RGBA8, BGRA8, 10-bit, depth 32, depth 24 stencil 8
++	case 103 ... 115: case 552: case 553: return 8;           // RG32, RGBA16, BGRA10_XR
++	case 123 ... 125: return 16;                              // RGBA32
++	default: return 0;
++	}
++}
++
+ @implementation MTLTextureInternal
+ 
+ #if DARLING_METAL_ENABLED
+@@ -248,7 +261,15 @@
+ 	blit->endEncoding();
+ 	cmd->commit();
+ 	cmd->waitUntilCompleted();
+-	memcpy(pixelBytes, buffer->contents(), size);
++	// only the region's pixels, as Metal does: rows past their last pixel stay untouched
++	size_t px = pixelSize(self.pixelFormat), rowBytes = px ? region.size.width * px : bytesPerRow;
++	if (rowBytes > bytesPerRow)
++		rowBytes = bytesPerRow;
++	for (size_t z = 0; z < (region.size.depth ? region.size.depth : 1); z++)
++		for (size_t y = 0; y < region.size.height; y++) {
++			size_t at = z * bytesPerImage + y * bytesPerRow;
++			memcpy((char*)pixelBytes + at, (char*)buffer->contents() + at, rowBytes);
++		}
+ }
+ 
+ #else
