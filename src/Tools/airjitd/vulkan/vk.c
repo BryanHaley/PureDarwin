@@ -3506,6 +3506,15 @@ void pd_vk_finish(void) {
   pd_vk_unlock();
 }
 
+void pd_vk_wait_idle(void) {
+  pd_vk_lock();
+  if (state == 1 && !_setjmp(job_fail)) {
+    pd_vk_flush(1);
+    vkQueueWaitIdle(queue);
+  }
+  pd_vk_unlock();
+}
+
 static void vk_finish_locked(void) {
   int bufs = 0;
 

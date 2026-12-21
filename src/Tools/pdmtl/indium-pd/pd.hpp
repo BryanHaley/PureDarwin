@@ -263,6 +263,8 @@ namespace IndiumPD {
 		void submit(std::shared_ptr<CommandBuffer> cb);
 		// waits for every committed command buffer
 		void waitIdle();
+		// the same before the process exits, for a few seconds at most
+		void drain();
 
 	private:
 		void run();

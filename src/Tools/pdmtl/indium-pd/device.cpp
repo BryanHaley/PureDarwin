@@ -697,8 +697,33 @@ namespace IndiumPD {
 		_worker.join();
 	}
 
+	static std::mutex exitMu;
+	static std::weak_ptr<Device> exitDevice;
+
+	// exit() destroys LLVM's and the Vulkan driver's globals, which a job still running would use
+	static void drainAtExit() {
+		std::shared_ptr<Device> d;
+		{
+			std::lock_guard<std::mutex> lock(exitMu);
+			d = exitDevice.lock();
+		}
+		if (d)
+			d->drain();
+	}
+
 	std::shared_ptr<Indium::CommandQueue> Device::newCommandQueue() {
+		static std::once_flag once;
+
 		Indium::ensureStarted();
+		{
+			std::lock_guard<std::mutex> lock(exitMu);
+			exitDevice = weak_from_this();
+		}
+		// exit handlers run newest first: the driver is loaded before this one is added
+		std::call_once(once, [] {
+			pd_vk_enabled();
+			atexit(drainAtExit);
+		});
 		return std::make_shared<CommandQueue>(shared_from_this());
 	}
 
@@ -809,6 +834,18 @@ namespace IndiumPD {
 		std::unique_lock<std::mutex> lock(_mu);
 
 		_idle.wait(lock, [this] { return _queue.empty() && !_busy; });
+	}
+
+	void Device::drain() {
+		if (std::this_thread::get_id() == _worker.get_id())
+			return;
+		std::unique_lock<std::mutex> lock(_mu);
+
+		// a buffer that waits for an event nobody signals must not hold up the exit
+		if (_idle.wait_for(lock, std::chrono::seconds(5), [this] { return _queue.empty() && !_busy; })) {
+			lock.unlock();
+			pd_vk_wait_idle();
+		}
 	}
 
 	void Device::run() {
