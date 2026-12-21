@@ -45,16 +45,18 @@ static int md_int(LLVMValueRef v, unsigned *out) {
 static int entry_node(struct a2s *a, LLVMValueRef *ops) {
   for (unsigned k = 0; k < A2S_ARRAY_LEN(entry_lists); k++) {
     unsigned n = LLVMGetNamedMetadataNumOperands(a->mod, entry_lists[k]);
-    LLVMValueRef eps[64];
+    LLVMValueRef *eps = n ? malloc(n * sizeof(*eps)) : 0;
 
-    if (!n || n > 64)
+    if (!eps)
       continue;
-
     LLVMGetNamedMetadataOperands(a->mod, entry_lists[k], eps);
     for (unsigned e = 0; e < n; e++) {
-      if (md_ops(eps[e], ops, 8) >= 3 && ops[0] == a->fn)
+      if (md_ops(eps[e], ops, 8) >= 3 && ops[0] == a->fn) {
+        free(eps);
         return (int)k;
+      }
     }
+    free(eps);
   }
 
   return -1;

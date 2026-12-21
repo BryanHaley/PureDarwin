@@ -38,7 +38,7 @@ struct pdmtl_fn {
 
 struct pdmtl_lib {
   unsigned n;
-  struct pdmtl_fn fn[64];
+  struct pdmtl_fn fn[];
 };
 
 static uint8_t *arena;
@@ -345,12 +345,16 @@ struct pdmtl_lib *pdmtl_lib_load_data(const void *data, size_t size) {
   if (len < 0x58 || memcmp(m, "MTLB", 4))
     return 0;
 
-  lib = calloc(1, sizeof(*lib));
   uint64_t flist = rd(m + 0x18, 8), bcsec = rd(m + 0x48, 8);
-  uint32_t nfn = (uint32_t)rd(m + flist, 4);
+  uint32_t nfn;
   const uint8_t *p = m + flist + 4;
 
-  for (uint32_t i = 0; i < nfn && lib->n < PD_ARRAY_LEN(lib->fn); i++) {
+  if (flist + 4 > (uint64_t)len || (nfn = (uint32_t)rd(m + flist, 4)) > (uint64_t)len / 8)
+    return 0;
+  lib = calloc(1, sizeof(*lib) + (size_t)nfn * sizeof(lib->fn[0]));
+  if (!lib)
+    return 0;
+  for (uint32_t i = 0; i < nfn; i++) {
     uint32_t esize = (uint32_t)rd(p, 4);
     const uint8_t *t = p + 4, *end = p + esize;
     char name[96] = "";
