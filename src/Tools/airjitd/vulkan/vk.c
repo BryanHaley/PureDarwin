@@ -70,7 +70,7 @@ void logv2(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
   X(vkCmdCopyImageToBuffer) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateShaderModule)                             \
   X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool)         \
   X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreatePipelineLayout) X(vkCreateComputePipelines)          \
-  X(vkCreateGraphicsPipelines) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants)                   \
+  X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants)                   \
   X(vkCmdDispatch) X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCmdBeginRenderPass)        \
   X(vkCmdEndRenderPass) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdBindVertexBuffers)
 
@@ -5596,6 +5596,20 @@ static struct pipe *find_pipe(uint64_t key) {
   return 0;
 }
 
+// a long-running process fills the cache: between jobs, once the GPU is done with them, the pipelines go and
+// are built again as needed. Their layouts and render passes are kept: the descriptor set cache matches on layouts
+static void drop_pipes(void) {
+  pd_vk_flush(1);
+  vkQueueWaitIdle(queue);
+  for (unsigned i = 0; i < npipes; i++) {
+    if (pipes[i].p)
+      vkDestroyPipeline(dev, pipes[i].p, 0);
+  }
+  logmsg("AIRJITD: pipeline cache full, %u pipelines dropped", npipes);
+  npipes = 0;
+  memset(pipehash, 0, sizeof(pipehash));
+}
+
 static struct pipe *add_pipe(uint64_t key) {
   unsigned slot = pipe_slot(key);
 
@@ -5942,6 +5956,8 @@ static int run_job(int (*fn)(void *, uint8_t *, uint32_t), void *r, uint8_t *bas
   reason[0] = 0;
   if (!ready())
     return PD_VK_FALLBACK;
+  if (npipes >= sizeof(pipes) / sizeof(pipes[0]) - 32)
+    drop_pipes();
   njobimgs = 0, job_count++, nhostmaps = 0, job_is_tile = 0;
   draw_rect.on = 0;
   job_restarts = 0;
