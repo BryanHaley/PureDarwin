@@ -433,6 +433,7 @@ static size_t constantBytes(NSUInteger type) {
 #import <Metal/MTLComputePipeline.h>
 #import <Metal/MTLRenderPipeline.h>
 #include <indium/pd-sync.hpp>
+#include <indium/pd-tile.hpp>
 #include <mach/mach_time.h>
 #include <IOKit/IOKitLib.h>
 #include <condition_variable>
@@ -440,6 +441,24 @@ static size_t constantBytes(NSUInteger type) {
 #include <vector>
 
 typedef void (^PDSharedEventNotificationBlock)(id event, uint64_t value);
+
+std::optional<Indium::StageInputOutputDescriptor> PDStageInput(MTLStageInputOutputDescriptor *d) {
+  Indium::StageInputOutputDescriptor o;
+
+  if (!d)
+    return std::nullopt;
+  for (NSUInteger i = 0; i < 31; i++) {
+    MTLAttributeDescriptor2 *a = d.attributes[i];
+    MTLBufferLayoutDescriptor2 *l = d.layouts[i];
+
+    if (a.format)
+      o.attributes[i] = {a.bufferIndex, a.offset, (Indium::AttributeFormat)a.format};
+    if (l.stride)
+      o.layouts[i] = {l.stride, (Indium::StepFunction)l.stepFunction, l.stepRate};
+  }
+  o.indexBufferIndex = d.indexBufferIndex, o.indexType = (Indium::IndexType)d.indexType;
+  return o;
+}
 
 @interface PDEvent : NSObject {
 @public
@@ -1671,7 +1690,7 @@ NSData *PDMetalCompileViaService(NSString *source, NSDictionary *macros, NSStrin
   return result;
 }
 
-// features PD has no path for: sparse textures, mesh and tessellation drawing, occlusion counting, texture views and
+// features PD has no path for: sparse textures, mesh drawing, occlusion counting, texture views and
 // sharing. Asked about, the answer is none; set or drawn, nothing happens
 @implementation MTLDeviceInternal (PDSparse)
 - (NSInteger)sparseTextureTier {
@@ -1709,7 +1728,8 @@ NSData *PDMetalCompileViaService(NSString *source, NSDictionary *macros, NSStrin
   (void)scope;
 }
 - (void)setStageInRegion:(MTLRegion)region {
-  (void)region;
+  self.encoder->setStageInRegion({{region.origin.x, region.origin.y, region.origin.z},
+                                  {region.size.width, region.size.height, region.size.depth}});
 }
 @end
 
@@ -1742,7 +1762,8 @@ PD_IGNORED_STAGE(Mesh)
   (void)buffer, (void)offset, (void)object, (void)mesh;
 }
 - (void)setTessellationFactorBuffer:(id)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)stride {
-  (void)buffer, (void)offset, (void)stride;
+  (void)stride;
+  IndiumPD::setTessellationFactors(self.encoder, buffer ? ((MTLBufferInternal *)buffer).buffer : nullptr, offset);
 }
 - (void)drawPatches:(NSUInteger)controlPoints
                patchStart:(NSUInteger)start
@@ -1751,8 +1772,9 @@ PD_IGNORED_STAGE(Mesh)
    patchIndexBufferOffset:(NSUInteger)indexOffset
             instanceCount:(NSUInteger)instances
              baseInstance:(NSUInteger)baseInstance {
-  (void)controlPoints, (void)start, (void)count, (void)indexBuffer, (void)indexOffset, (void)instances,
-      (void)baseInstance;
+  (void)controlPoints;
+  IndiumPD::drawPatches(self.encoder, start, count, indexBuffer ? ((MTLBufferInternal *)indexBuffer).buffer : nullptr,
+                        indexOffset, instances, baseInstance);
 }
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset {
   (void)mode, (void)offset;

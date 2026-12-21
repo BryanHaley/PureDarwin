@@ -764,6 +764,46 @@ unsigned pdmtl_fn_constants(const struct pdmtl_fn *fn, struct pdmtl_constant_inf
   return n;
 }
 
+unsigned pdmtl_fn_patch(const struct pdmtl_fn *fn) {
+  size_t nl = strlen(fn->name) + 1;
+  LLVMContextRef ctx = LLVMContextCreate();
+  LLVMMemoryBufferRef buf =
+      LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)fn->bytes + 6 + nl, fn->size - 6 - nl, fn->name);
+  LLVMModuleRef mod = 0;
+  unsigned corners = 0;
+
+  if (!LLVMParseBitcodeInContext2(ctx, buf, &mod)) {
+    LLVMValueRef fv = LLVMGetNamedFunction(mod, fn->name);
+    unsigned n = LLVMGetNamedMetadataNumOperands(mod, "air.vertex");
+    LLVMValueRef *eps = calloc(n ? n : 1, sizeof(*eps));
+
+    LLVMGetNamedMetadataOperands(mod, "air.vertex", eps);
+    for (unsigned i = 0; i < n; i++) {
+      LLVMValueRef ops[8], patch[8];
+      unsigned no = LLVMGetMDNodeNumOperands(eps[i]), len = 0;
+
+      if (no < 4 || no > 8)
+        continue;
+      LLVMGetMDNodeOperands(eps[i], ops);
+      if (ops[0] != fv)
+        continue;
+      no = LLVMGetMDNodeNumOperands(ops[3]);
+      if (no < 2 || no > 8)
+        continue;
+      LLVMGetMDNodeOperands(ops[3], patch);
+
+      const char *s = LLVMGetMDString(patch[0], &len);
+      if (!s || len != 9 || memcmp(s, "air.patch", 9) || !(s = LLVMGetMDString(patch[1], &len)))
+        continue;
+      corners = len == 4 && !memcmp(s, "quad", 4) ? 4 : 3;
+    }
+    free(eps);
+    LLVMDisposeModule(mod);
+  }
+  LLVMContextDispose(ctx);
+  return corners;
+}
+
 static int ready(uint32_t id, const uint8_t *mtl, uint32_t size, const char *what) {
   struct pd_metallib ml;
   int rc;
@@ -984,7 +1024,9 @@ void pdmtl_finish(void) {
 #endif
 }
 
-void pdmtl_fill(const struct PDDrawTex *t, const float rgba[4]) {
+void pdmtl_fill(const struct PDDrawTex *t, const double color[4]) {
+  float rgba[4] = { (float)color[0], (float)color[1], (float)color[2], (float)color[3] };
+  uint32_t bits[4];
 #ifdef AIRJITD_OPENGL
   if (pd_gl_enabled() && pd_gl_clear(t,rgba,arena,(uint32_t)arena_size)) {
 #ifdef AIRJITD_VULKAN
@@ -996,15 +1038,22 @@ void pdmtl_fill(const struct PDDrawTex *t, const float rgba[4]) {
 
   uint8_t px[16];
   unsigned bpp = tex_bpp(t->fmt);
+  int integer = pd_fmt_is_int(t->fmt);
 
+  for (unsigned c = 0; c < 4; c++) {
+    bits[c] = (uint32_t)(int64_t)color[c];
+  }
 #ifdef AIRJITD_VULKAN
   // a resident attachment is cleared where it lives
-  if (pd_vk_clear(t, rgba, 0, 1))
+  if (pd_vk_clear(t, integer ? (const float *)bits : rgba, 0, 1))
     return;
   pd_vk_sync(t->off, t->bpr * t->h);
 #endif
   pdmtl_sync(t->off, t->bpr * t->h);
-  pd_texel_store(t->fmt, px, rgba);
+  if (integer)
+    pd_texel_store_bits(t->fmt, px, bits);
+  else
+    pd_texel_store(t->fmt, px, rgba);
   for (uint32_t y = 0; y < t->h; y++) {
     for (uint32_t x = 0; x < t->w; x++) {
       memcpy(arena + t->off + (size_t)y * t->bpr + (size_t)x * bpp, px, bpp);

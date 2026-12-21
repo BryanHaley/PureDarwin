@@ -568,6 +568,11 @@ namespace IndiumPD {
 		pdmtl_fn_free(_fn);
 	}
 
+	unsigned Function::patch() {
+		std::call_once(_patchOnce, [this] { _patch = pdmtl_fn_patch(_fn); });
+		return _patch;
+	}
+
 	std::shared_ptr<Indium::Device> Function::device() {
 		return _device.lock();
 	}
@@ -660,8 +665,9 @@ namespace IndiumPD {
 		return s;
 	}
 
-	ComputePipelineState::ComputePipelineState(std::shared_ptr<Device> device, std::shared_ptr<Function> function)
-		: _device(device), _function(function) {
+	ComputePipelineState::ComputePipelineState(std::shared_ptr<Device> device, std::shared_ptr<Function> function,
+	                                           std::optional<Indium::StageInputOutputDescriptor> stageInput)
+		: _device(device), _function(function), _stageInput(std::move(stageInput)) {
 		_maxTotalThreadsPerThreadgroup = 1024;
 		_threadExecutionWidth = 32;
 		_staticThreadgroupMemoryLength = 0;
@@ -736,7 +742,12 @@ namespace IndiumPD {
 
 	std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(const Indium::ComputePipelineDescriptor &desc, Indium::PipelineOption options,
 	                                                                              std::shared_ptr<Indium::ComputePipelineReflection> reflection) {
-		return newComputePipelineState(desc.computeFunction, options, reflection);
+		auto f = std::dynamic_pointer_cast<Function>(desc.computeFunction);
+
+		if (!f || !desc.stageInputDescriptor)
+			return newComputePipelineState(desc.computeFunction, options, reflection);
+		Indium::ensureStarted();
+		return std::make_shared<ComputePipelineState>(shared_from_this(), f, desc.stageInputDescriptor);
 	}
 
 	std::shared_ptr<Indium::ComputePipelineState> Device::newComputePipelineState(std::shared_ptr<Indium::Function> function, Indium::PipelineOption,

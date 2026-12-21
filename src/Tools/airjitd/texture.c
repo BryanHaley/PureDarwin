@@ -413,7 +413,7 @@ void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]) {
 
 // integer formats take no blending
 int pd_fmt_is_int(unsigned fmt) {
-  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || fmt == PD_FMT_STENCIL8;
+  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || (fmt >= PD_FMT_R8UI && fmt <= PD_FMT_RGBA32I) || fmt == PD_FMT_STENCIL8;
 }
 
 int pd_fmt_is_compressed(unsigned fmt) {
@@ -780,7 +780,7 @@ static unsigned int_lanes(unsigned fmt, unsigned *bytes, int *sign) {
   return 0;
 }
 
-static void texel_bits(unsigned fmt, const uint8_t *p, uint32_t *out) {
+void pd_texel_load_bits(unsigned fmt, const uint8_t *p, uint32_t *out) {
   unsigned bytes, n, c;
   int sign;
   float f[4];
@@ -806,29 +806,31 @@ void pd_read_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t *out)
   out[0] = out[1] = out[2] = 0, out[3] = 1;
   if (!t || !t->data || x >= t->w || y >= t->h)
     return;
-  texel_bits(t->fmt, pd_texel_addr(t->data, t->bpr, t->fmt, x, y), out);
+  pd_texel_load_bits(t->fmt, pd_texel_addr(t->data, t->bpr, t->fmt, x, y), out);
 }
 
-void pd_write_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, const uint32_t *in) {
+void pd_texel_store_bits(unsigned fmt, uint8_t *px, const uint32_t *in) {
   unsigned bytes, n, c;
   int sign;
-  uint8_t *p;
   float f[4];
 
-  if (!t || !t->data || x >= t->w || y >= t->h || pd_is_dry())
-    return;
-  p = pd_texel_addr(t->data, t->bpr, t->fmt, x, y);
-  if (!(n = int_lanes(t->fmt, &bytes, &sign))) {
+  if (!(n = int_lanes(fmt, &bytes, &sign))) {
     for (c = 0; c < 4; c++) {
       f[c] = (float)in[c];
     }
-    pd_texel_store(t->fmt, p, f);
+    pd_texel_store(fmt, px, f);
     return;
   }
   // a value too wide for its lane is cut to its low bits, as Metal stores it
   for (c = 0; c < n; c++) {
-    memcpy(p + c * bytes, &in[c], bytes);
+    memcpy(px + c * bytes, &in[c], bytes);
   }
+}
+
+void pd_write_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, const uint32_t *in) {
+  if (!t || !t->data || x >= t->w || y >= t->h || pd_is_dry())
+    return;
+  pd_texel_store_bits(t->fmt, pd_texel_addr(t->data, t->bpr, t->fmt, x, y), in);
 }
 
 uint32_t pd_tex_width(const struct PDTex *t) {
@@ -936,7 +938,7 @@ static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, uns
   }
   p += (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt);
   if (op->bits) {
-    texel_bits(t->fmt, p, u);
+    pd_texel_load_bits(t->fmt, p, u);
     memcpy(out, u, sizeof(u));
     return;
   }

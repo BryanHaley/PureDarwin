@@ -5721,7 +5721,9 @@ static int split_group(const struct a2s_reflect *r, const uint32_t tpg[3], uint3
 static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint32_t msize, const uint32_t tpg[3],
                         const uint32_t groups[3], const uint64_t grid[3], const struct PDDrawBuffer *bufs,
                         const struct PDDrawTex *texs, const uint32_t *samp, const struct PDDrawTex *rt, int tile,
-                        uint32_t ib_width, const uint32_t *tgmem, const struct PDTexLayout *layouts) {
+                        uint32_t ib_width, const uint32_t *tgmem, const struct PDComputeExt *ext) {
+  const struct PDTexLayout *layouts = pd_compute_ext(ext) ? ext->texLayout : 0;
+  struct PDDrawBuffer all[PD_METAL_BUFS];
   struct shader *sh;
   struct stage_res s;
   struct spec sp;
@@ -5736,6 +5738,12 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
 
   if (resident_mode)
     presync_buffers(bufs, PD_CS_BUFS);
+  memset(all, 0, sizeof(all));
+  for (k = 0; k < PD_METAL_BUFS; k++) {
+    const struct PDDrawBuffer *b = pd_compute_buffer(bufs, ext, k);
+    if (b)
+      all[k] = *b;
+  }
   sh = translate(mtl, msize, 0, 0);
   // a grid that leaves an edge group partial: its missing threads would still run here (Vulkan has no
   // partial workgroups) and, past a barrier, cannot simply return
@@ -5764,7 +5772,7 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
     }
     s.att[k] = &jobimgs[njobimgs++];
   }
-  bind_stage(&s, base, bsize, bufs, PD_CS_BUFS, texs, samp, 0, &nw, wmaps, wsrc, layouts);
+  bind_stage(&s, base, bsize, all, PD_METAL_BUFS, texs, samp, 0, &nw, wmaps, wsrc, layouts);
   pd_vk_last.upload += now_us() - t0;
 
   t0 = now_us();
@@ -6100,7 +6108,7 @@ static int do_compute(void *vr, uint8_t *base, uint32_t bsize) {
     return 0;
   unknown_pixel = 1;
   return compute_like(base, bsize, base + q->mOff, q->mSize, tpg, groups, grid, q->buf, q->tex, q->samp, 0, 0, q->imageblock[0], q->tgmem,
-                      pd_compute_ext(&q->ext) ? q->ext.texLayout : 0);
+                      &q->ext);
 }
 
 static int do_tile(void *vr, uint8_t *base, uint32_t bsize) {
@@ -6118,7 +6126,7 @@ static int do_tile(void *vr, uint8_t *base, uint32_t bsize) {
   }
   unknown_pixel = 1;
   return compute_like(base, bsize, base + q->mOff, q->mSize, tpg, groups, grid, q->buf, q->tex, q->samp, q->rt, 1, 0, q->tgmem,
-                      pd_compute_ext(&q->ext) ? q->ext.texLayout : 0);
+                      &q->ext);
 }
 
 int pd_vk_compute(struct PDComputeRequest *r, uint8_t *base, uint32_t bsize) {
@@ -6147,12 +6155,16 @@ static VkBlendOp blend_op(unsigned o) {
   return o < 5 ? m[o] : VK_BLEND_OP_ADD;
 }
 
+static int is_integer(unsigned fmt) {
+  return fmts[fmt].kind == 'u' || fmts[fmt].kind == 'i';
+}
+
 static VkPipelineColorBlendAttachmentState blend_state(uint32_t st, int integer) {
   VkPipelineColorBlendAttachmentState b = { 0 };
   unsigned m = st >> 28;
 
   b.colorWriteMask = 15;
-  if (integer)
+  if (integer && !(st & 1))
     return b;
 
   // unknown state: premultiplied source over, what the CPU path does
@@ -6164,7 +6176,7 @@ static VkPipelineColorBlendAttachmentState blend_state(uint32_t st, int integer)
   }
 
   b.colorWriteMask = (m & 8 ? 1 : 0) | (m & 4 ? 2 : 0) | (m & 2 ? 4 : 0) | (m & 1 ? 8 : 0);
-  if (st & 2) {
+  if ((st & 2) && !integer) {
     b.blendEnable = 1;
     b.srcColorBlendFactor = blend_factor((st >> 2) & 31), b.dstColorBlendFactor = blend_factor((st >> 7) & 31);
     b.srcAlphaBlendFactor = blend_factor((st >> 12) & 31), b.dstAlphaBlendFactor = blend_factor((st >> 17) & 31);
@@ -6229,7 +6241,7 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
     int written = 0;
 
     // attachments 1-3 with state 0 store unblended (bridge.h), attachment 0 falls back to source over
-    cba[k] = blend_state(k && !st ? 0xf0000001u : st, atts[k] && fmts[atts[k]->t.fmt].kind == 'u');
+    cba[k] = blend_state(k && !st ? 0xf0000001u : st, atts[k] && is_integer(atts[k]->t.fmt));
     for (unsigned o = 0; o < fr->nout; o++) {
       written |= fr->out[o].target == k;
     }
@@ -6682,7 +6694,7 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   for (k = 0; k < fs->refl->nout; k++) {
     struct img *a = atts[fs->refl->out[k].target];
     // an integer output into a float attachment (or back) is undefined in Vulkan: the CPU decides
-    if (a && (fmts[a->t.fmt].kind == 'u') != (fs->refl->out[k].elem == 'u'))
+    if (a && is_integer(a->t.fmt) != (fs->refl->out[k].elem == 'u'))
       decline("attachment %u format %u against a %s output", fs->refl->out[k].target, a->t.fmt,
               fs->refl->out[k].elem == 'u' ? "integer" : "float");
   }

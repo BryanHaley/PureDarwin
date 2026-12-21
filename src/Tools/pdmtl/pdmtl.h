@@ -56,6 +56,9 @@ struct pdmtl_constant_info {
 
 unsigned pdmtl_fn_constants(const struct pdmtl_fn *fn, struct pdmtl_constant_info *out, unsigned max);
 
+// the corners of a [[patch(triangle or quad)]] vertex function's patch, 0 for any other function
+unsigned pdmtl_fn_patch(const struct pdmtl_fn *fn);
+
 // dispatchThreads:threadsPerThreadgroup: with buffers at [[buffer(i)]], 0 or a daemon error
 int pdmtl_dispatch_threads(struct pdmtl_fn *fn, const struct pdmtl_buf *bufs, unsigned nbufs, const uint64_t grid[3],
                            const uint64_t tpg[3]);
@@ -108,7 +111,7 @@ int pdmtl_exec_draw(void *req);
 int pdmtl_exec_tile(void *req);
 
 // every pixel of a texture in the arena set to one colour, in the texture's format
-void pdmtl_fill(const struct PDDrawTex *t, const float rgba[4]);
+void pdmtl_fill(const struct PDDrawTex *t, const double rgba[4]);
 
 // a depth/stencil texture's depth and stencil set (which: PDMTL_CLEAR_*), as a pass's clear does
 #define PDMTL_CLEAR_DEPTH 1

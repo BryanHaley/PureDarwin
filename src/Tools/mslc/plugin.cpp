@@ -40,6 +40,7 @@ const char *const msl_names[] = {
   "threads_per_threadgroup", "threadgroups_per_grid", "threads_per_grid", "thread_index_in_threadgroup",
   "thread_index_in_simdgroup", "simdgroup_index_in_threadgroup", "threads_per_simdgroup",
   "simdgroups_per_threadgroup", "thread_index_in_quadgroup", "quadgroup_index_in_threadgroup",
+  "patch", "patch_id", "position_in_patch", "grid_size", "grid_origin",
   "render_target_array_index", "viewport_array_index", "raster_order_group", "function_constant", "id",
   "msl_vertex", "msl_fragment", "msl_kernel", "msl_constant", "msl_threadgroup",
 };
@@ -184,7 +185,7 @@ std::string join_attrs(const Decl *D) {
     return r;
 
   for (auto &s : it->second) {
-    if (s == "constant" || !s.compare(0, 4, "msl_"))
+    if (s == "constant" || !s.compare(0, 4, "msl_") || !s.compare(0, 6, "patch("))
       continue;
     if (!r.empty())
       r += ",";
@@ -473,7 +474,12 @@ struct Desc {
   void entry(const FunctionDecl *fd, const std::string &stage) {
     QualType rt = fd->getReturnType();
 
+    std::string patch;
+
     out = "E|" + stage + "|" + fd->getNameAsString() + "\n";
+    // [[patch(quad, 4)]]
+    if (has_attr(fd, "patch", &patch))
+      out += "A|" + patch + "\n";
     if (rt->isVoidType()) {
       out += "R|void\n";
     } else if (const RecordDecl *rd = rt->getAsRecordDecl()) {

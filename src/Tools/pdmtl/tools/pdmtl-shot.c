@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
   struct pdmtl_buf ub;
   struct pdmtl_tex tex;
   struct PDDrawTex dt;
-  float black[4] = { 0, 0, 0, 1 };
+  double black[4] = { 0, 0, 0, 1 };
   FILE *f;
 
   if (argc == 4 && !strcmp(argv[1], "-c"))

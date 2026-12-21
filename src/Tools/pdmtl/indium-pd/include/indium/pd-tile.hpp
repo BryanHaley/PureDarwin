@@ -21,6 +21,10 @@ namespace IndiumPD {
 	                  std::shared_ptr<Indium::Buffer> args, size_t argOffset);
 	void dispatchIndirect(std::shared_ptr<Indium::ComputeCommandEncoder> encoder, std::shared_ptr<Indium::Buffer> args, size_t argOffset,
 	                      Indium::Size threadsPerThreadgroup);
+	// tessellation: factors are read when the draw runs too, one set per patch or for all as the pipeline says
+	void setTessellationFactors(std::shared_ptr<Indium::RenderCommandEncoder> encoder, std::shared_ptr<Indium::Buffer> buffer, size_t offset);
+	void drawPatches(std::shared_ptr<Indium::RenderCommandEncoder> encoder, size_t start, size_t count,
+	                 std::shared_ptr<Indium::Buffer> indexBuffer, size_t indexOffset, size_t instances, size_t baseInstance);
 	// the executor's tile size
 	constexpr size_t tileSize = 32;
 };

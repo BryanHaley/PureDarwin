@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -189,10 +190,14 @@ namespace IndiumPD {
 		~Function() override;
 		std::shared_ptr<Indium::Device> device() override;
 		struct pdmtl_fn *fn() const { return _fn; }
+		// a [[patch]] function's corners (pdmtl_fn_patch)
+		unsigned patch();
 
 	private:
 		std::weak_ptr<Device> _device;
 		struct pdmtl_fn *_fn;
+		std::once_flag _patchOnce;
+		unsigned _patch = 0;
 	};
 
 	class Library: public Indium::Library {
@@ -223,7 +228,8 @@ namespace IndiumPD {
 
 	class ComputePipelineState: public Indium::ComputePipelineState {
 	public:
-		ComputePipelineState(std::shared_ptr<Device> device, std::shared_ptr<Function> function);
+		ComputePipelineState(std::shared_ptr<Device> device, std::shared_ptr<Function> function,
+		                     std::optional<Indium::StageInputOutputDescriptor> stageInput = std::nullopt);
 		std::shared_ptr<Indium::Device> device() override;
 		size_t imageblockMemoryLength(Indium::Size) override { return 0; }
 		std::shared_ptr<Indium::FunctionHandle> functionHandle(std::shared_ptr<Indium::Function>) override { return nullptr; }
@@ -231,10 +237,12 @@ namespace IndiumPD {
 		std::shared_ptr<Indium::VisibleFunctionTable> newVisibleFunctionTable(const Indium::VisibleFunctionTableDescriptor &) override { return nullptr; }
 		std::shared_ptr<Indium::IntersectionFunctionTable> newIntersectionFunctionTable(const Indium::IntersectionFunctionTableDescriptor &) override { return nullptr; }
 		std::shared_ptr<Function> function() const { return _function; }
+		const std::optional<Indium::StageInputOutputDescriptor> &stageInput() const { return _stageInput; }
 
 	private:
 		std::weak_ptr<Device> _device;
 		std::shared_ptr<Function> _function;
+		std::optional<Indium::StageInputOutputDescriptor> _stageInput;
 	};
 
 	class CommandBuffer;

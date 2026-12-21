@@ -720,7 +720,7 @@ void pdmtl_clear(struct pdmtl_drawable *d, float r, float g, float b, float a) {
 
   if (w->gl) {
     struct PDDrawTex t={.off=d->texture.off,.w=d->texture.w,.h=d->texture.h,.bpr=d->texture.bpr,.fmt=d->texture.fmt};
-    float color[4]={r,g,b,a}; pdmtl_fill(&t,color); return;
+    double color[4]={r,g,b,a}; pdmtl_fill(&t,color); return;
   }
   if (w->zero) {
     VkClearColorValue c = { { r, g, b, a } };

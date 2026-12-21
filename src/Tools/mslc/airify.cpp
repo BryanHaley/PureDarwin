@@ -58,7 +58,7 @@ struct Line {
 
 struct Entry {
   Function *fn;
-  std::string stage, name;
+  std::string stage, name, patch;
   Line ret;
   std::vector<Line> outs, params;
 };
@@ -176,6 +176,8 @@ static std::vector<Entry> read_entries(Module &m) {
       char k = ln.f[0][0];
       if (k == 'E')
         e.stage = ln.f[1], e.name = ln.f[2];
+      else if (k == 'A')
+        e.patch = ln.f[1];
       else if (k == 'R')
         e.ret = ln;
       else if (k == 'O')
@@ -342,6 +344,67 @@ static MDNode *struct_info(LLVMContext &c, const std::vector<Line> &ls) {
   return si.get();
 }
 
+// Inputs PD Metal generates for a function in buffer 31. A tessellated vertex has { float3 position in patch, uint
+// patch id } per vertex id. A kernel has the stage_in region (see StageIn), then every thread's attributes.
+enum { STAGE_IN_BUF = 31 };
+
+struct Generated {
+  Value *buf = nullptr, *id = nullptr;
+};
+
+static bool generated_builtin(const Line &p) {
+  if (p.f[2] != "builtin")
+    return false;
+  std::string n = attr_name(p.f[3]);
+  return n == "position_in_patch" || n == "patch_id" || n == "grid_size" || n == "grid_origin";
+}
+
+// the first lanes of a loaded vector as the type a parameter wants
+static Value *fit(IRBuilder<> &b, Value *v, Type *t) {
+  unsigned n = isa<FixedVectorType>(t) ? cast<FixedVectorType>(t)->getNumElements() : 1;
+
+  if (n == 1 && !t->isVectorTy()) {
+    if (v->getType()->isVectorTy())
+      v = b.CreateExtractElement(v, (uint64_t)0);
+  } else {
+    SmallVector<int, 4> mask;
+    for (unsigned i = 0; i < n; i++)
+      mask.push_back((int)i);
+    v = b.CreateShuffleVector(v, mask);
+  }
+  return t->isFPOrFPVectorTy() ? b.CreateFPCast(v, t) : b.CreateZExtOrTrunc(v, t);
+}
+
+static Value *load_at(IRBuilder<> &b, const Generated &g, Type *t, Value *off, unsigned align) {
+  return b.CreateAlignedLoad(t, b.CreateInBoundsGEP(b.getInt8Ty(), g.buf, off), Align(align));
+}
+
+static Value *load_generated(IRBuilder<> &b, const Generated &g, const std::string &name, Type *t) {
+  Type *f4 = FixedVectorType::get(b.getFloatTy(), 4), *u4 = FixedVectorType::get(b.getInt32Ty(), 4);
+
+  if (name == "grid_origin" || name == "grid_size")
+    return fit(b, load_at(b, g, u4, b.getInt32(name == "grid_size" ? 16 : 0), 16), t);
+  Value *at = b.CreateMul(g.id, b.getInt32(16));
+  if (name == "patch_id")
+    return fit(b, load_at(b, g, b.getInt32Ty(), b.CreateAdd(at, b.getInt32(12)), 4), t);
+  return fit(b, load_at(b, g, f4, at, 16), t);
+}
+
+// attribute n of this thread: float lanes, then the same as integers
+static Value *load_attribute(IRBuilder<> &b, const Generated &g, unsigned n, Type *t) {
+  Type *u = b.getInt32Ty(), *lanes = t->isFPOrFPVectorTy() ? b.getFloatTy() : u;
+  Value *width = load_at(b, g, u, b.getInt32(12), 4), *height = load_at(b, g, u, b.getInt32(28), 4);
+  Value *x = b.CreateExtractElement(g.id, (uint64_t)0), *y = b.CreateExtractElement(g.id, 1);
+  Value *z = b.CreateExtractElement(g.id, 2);
+  Value *thread = b.CreateAdd(x, b.CreateMul(width, b.CreateAdd(y, b.CreateMul(height, z))));
+  Value *off = load_at(b, g, u, b.getInt32(32 + 8 * n), 4), *stride = load_at(b, g, u, b.getInt32(36 + 8 * n), 4);
+
+  off = b.CreateAdd(off, b.CreateMul(thread, stride));
+  if (lanes == u)
+    off = b.CreateAdd(off, b.getInt32(16));
+  return fit(b, load_at(b, g, FixedVectorType::get(lanes, 4), off, 16), t);
+}
+
 static Function *build_entry(Module &m, Entry &e) {
   LLVMContext &c = m.getContext();
   Function *f = e.fn;
@@ -351,6 +414,8 @@ static Function *build_entry(Module &m, Entry &e) {
   // per source parameter: how its G arguments start
   std::vector<unsigned> first;
   Type *rt;
+
+  bool generated = false;
 
   // AIR parameters: stage_in structs open into one parameter per member
   for (auto &p : e.params) {
@@ -363,6 +428,10 @@ static Function *build_entry(Module &m, Entry &e) {
       unsigned n = handle_count(p);
       pts.push_back(n > 1 ? ArrayType::get(h, n) : h);
     }
+    else if (generated_builtin(p))
+      generated = true;
+    else if (k == "stage_in" && e.stage == "kernel")
+      generated = true;
     else if (k == "builtin")
       pts.push_back(lty(c, p.f[4]));
     else if (k == "stage_in") {
@@ -372,6 +441,13 @@ static Function *build_entry(Module &m, Entry &e) {
     } else {
       fail("parameter kind " + k);
     }
+  }
+
+  unsigned gen_at = (unsigned)pts.size();
+  if (generated) {
+    Type *u = Type::getInt32Ty(c);
+    pts.push_back(PointerType::get(c, AS_CONSTANT));
+    pts.push_back(e.stage == "kernel" ? (Type *)FixedVectorType::get(u, 3) : u);
   }
 
   if (e.ret.f[1] == "void") {
@@ -394,6 +470,10 @@ static Function *build_entry(Module &m, Entry &e) {
   IRBuilder<> b(bb);
   std::vector<Value *> cargs;
   Value *ret_slot = nullptr;
+  Generated in;
+
+  if (generated)
+    in.buf = g->getArg(gen_at), in.id = g->getArg(gen_at + 1);
 
   if (sret) {
     Type *st = f->getParamStructRetType(0);
@@ -406,6 +486,26 @@ static Function *build_entry(Module &m, Entry &e) {
     const std::string &k = p.f[2];
     unsigned fi = i + (sret ? 1 : 0), gi = first[i];
     Type *ft = f->getArg(fi)->getType();
+
+    if (generated_builtin(p)) {
+      cargs.push_back(load_generated(b, in, attr_name(p.f[3]), lty(c, p.f[4])));
+      continue;
+    }
+    if (k == "stage_in" && e.stage == "kernel") {
+      Type *st = f->getParamByValType(fi);
+      if (!st)
+        fail("stage_in parameter not passed by value");
+      Value *slot = b.CreateAlloca(st);
+      for (auto &fl : p.sub) {
+        std::string x;
+        if (!has(split(fl.f[4], ','), "attribute", &x))
+          fail("kernel stage_in member without an attribute");
+        b.CreateStore(load_attribute(b, in, attr_int(x), lty(c, fl.f[2])), byte_ptr(b, slot, (unsigned)atoi(fl.f[1].c_str())));
+      }
+      cargs.push_back(slot);
+      continue;
+    }
+
     Value *v = g->getArg(gi);
     Md md(c);
 
@@ -479,6 +579,15 @@ static Function *build_entry(Module &m, Entry &e) {
     cargs.push_back(v);
   }
 
+  if (generated) {
+    Md buf(c), id(c);
+    buf.i(gen_at).s("air.buffer").s("air.location_index").i(STAGE_IN_BUF).i(1).s("air.read");
+    buf.s("air.address_space").i(AS_CONSTANT).s("air.arg_type_name").s("uchar").s("air.arg_name").s("generated");
+    id.i(gen_at + 1).s(e.stage == "kernel" ? "air.thread_position_in_grid" : "air.vertex_id");
+    id.s("air.arg_type_name").s(e.stage == "kernel" ? "uint3" : "uint").s("air.arg_name").s("generated_id");
+    args.push_back(buf.get()), args.push_back(id.get());
+  }
+
   CallInst *call = b.CreateCall(f, cargs);
   call->setCallingConv(CallingConv::C);
   if (e.ret.f[1] == "void") {
@@ -498,7 +607,14 @@ static Function *build_entry(Module &m, Entry &e) {
   }
 
   NamedMDNode *list = m.getOrInsertNamedMetadata("air." + e.stage);
-  list->addOperand(MDNode::get(c, { ValueAsMetadata::get(g), MDNode::get(c, outs), MDNode::get(c, args) }));
+  SmallVector<Metadata *, 4> entry = { ValueAsMetadata::get(g), MDNode::get(c, outs), MDNode::get(c, args) };
+  if (!e.patch.empty()) {
+    auto a = split(attr_arg(e.patch), ',');
+    Md pm(c);
+    pm.s("air.patch").s(a[0]).s("air.patch_control_point").i(a.size() > 1 ? (unsigned)atoi(a[1].c_str()) : 0);
+    entry.push_back(pm.get());
+  }
+  list->addOperand(MDNode::get(c, entry));
   return g;
 }
 

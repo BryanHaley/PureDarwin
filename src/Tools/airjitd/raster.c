@@ -195,8 +195,14 @@ static const struct {
   [53] = { 1, 2, 'h' },
 };
 
+unsigned pd_vertex_bytes(unsigned fmt) {
+  if (fmt >= PD_ARRAY_LEN(vfmts))
+    return 0;
+  return vfmts[fmt].kind == 'A' || vfmts[fmt].kind == 'B' ? 4 : vfmts[fmt].n * vfmts[fmt].bytes;
+}
+
 // lane k of an attribute as a float (f) and as integer bits (u)
-static void vertex_lanes(unsigned fmt, const uint8_t *p, float *f, uint32_t *u) {
+void pd_vertex_lanes(unsigned fmt, const uint8_t *p, float *f, uint32_t *u) {
   unsigned k, n = vfmts[fmt].n, b = vfmts[fmt].bytes;
   char kind = vfmts[fmt].kind;
 
@@ -261,7 +267,7 @@ static int fetch_attribute(struct pd_draw *d, unsigned slot, uint32_t vid, uint3
   float f[4];
 
   memset(s, 0, PD_ARG_SLOT);
-  if (!d->x || loc >= PD_VERTEX_ATTRS || !(at = &d->x->attr[loc])->format || at->format >= 56 || !vfmts[at->format].n)
+  if (!d->x || loc >= PD_VERTEX_ATTRS || !(at = &d->x->attr[loc])->format || !pd_vertex_bytes(at->format))
     return 0;
   l = &d->x->layout[at->buffer < PD_VERTEX_ATTRS ? at->buffer : 0];
   if (at->buffer >= PD_DRAW_BUFS || !(b = &d->r->vbuf[at->buffer])->size) {
@@ -270,9 +276,9 @@ static int fetch_attribute(struct pd_draw *d, unsigned slot, uint32_t vid, uint3
   }
   idx = l->step == 0 ? 0 : l->step == 2 ? d->x->baseInstance + (inst - d->x->baseInstance) / (l->rate ? l->rate : 1) : vid;
   addr = idx * l->stride + at->offset;
-  if (addr + (uint64_t)vfmts[at->format].n * vfmts[at->format].bytes > b->size)
+  if (addr + pd_vertex_bytes(at->format) > b->size)
     return PD_ERR_OUT_OF_RANGE;
-  vertex_lanes(at->format, d->base + b->off + addr, f, u);
+  pd_vertex_lanes(at->format, d->base + b->off + addr, f, u);
 
   for (k = 0; k < n; k++) {
     if (vs->pint[slot])
@@ -524,15 +530,26 @@ static uint8_t *frag_slot(struct pd_frag *f, unsigned i) {
 static void put_dest(struct pd_frag *f, unsigned slot, int x, int y) {
   const struct StageInfo *fs = f->d->fs;
   const struct PDDrawRequest *r = f->d->r;
-  unsigned c, loc = fs->ploc[slot];
+  unsigned c, loc = fs->ploc[slot], fmt = loc == 0 ? r->tfmt : loc < 4 ? r->rt[loc].fmt : 0;
+  const uint8_t *px = 0;
+  uint32_t bits[4];
   float dst[4] = { 0 };
 
   if (loc == 0)
-    pd_texel_load(r->tfmt, pd_texel_addr(f->d->target, r->tbpr, r->tfmt, x, y), dst);
+    px = pd_texel_addr(f->d->target, r->tbpr, fmt, x, y);
   else if (loc < 4 && r->rt[loc].w && (uint32_t)x < r->rt[loc].w && (uint32_t)y < r->rt[loc].h)
-    pd_texel_load(r->rt[loc].fmt, pd_texel_addr(f->d->base + r->rt[loc].off, r->rt[loc].bpr, r->rt[loc].fmt, x, y), dst);
+    px = pd_texel_addr(f->d->base + r->rt[loc].off, r->rt[loc].bpr, fmt, x, y);
 
   memset(frag_slot(f, slot), 0, PD_ARG_SLOT);
+  if (px && fs->pint[slot]) {
+    pd_texel_load_bits(fmt, px, bits);
+    for (c = 0; c < fs->pcount[slot] && c < 4; c++) {
+      memcpy(frag_slot(f, slot) + c * fs->pwidth[slot], &bits[c], fs->pwidth[slot] < 4 ? fs->pwidth[slot] : 4);
+    }
+    return;
+  }
+  if (px)
+    pd_texel_load(fmt, px, dst);
 
   for (c = 0; c < fs->pcount[slot] && c < 4; c++) {
     put_lane(frag_slot(f, slot), c, fs->pwidth[slot] == 2, dst[c]);
@@ -686,19 +703,43 @@ static void pad_output(float *col, unsigned n) {
   }
 }
 
+// integer output i of the stage, at out, through the write mask
+static void store_integer(const struct StageInfo *fs, unsigned i, const uint8_t *out, unsigned fmt, uint32_t blend, uint8_t *px) {
+  uint32_t u[4] = { 0, 0, 0, 1 }, cur[4];
+  unsigned k;
+
+  for (k = 0; k < fs->elemCount[i] && k < 4; k++) {
+    u[k] = 0;
+    memcpy(&u[k], out + k * fs->elemInt[i], fs->elemInt[i] < 4 ? fs->elemInt[i] : 4);
+  }
+  if ((blend & PD_BLEND_KNOWN) && PD_BLEND_MASK(blend) != PD_MASK_ALL) {
+    pd_texel_load_bits(fmt, px, cur);
+    for (k = 0; k < 4; k++) {
+      if (!(PD_BLEND_MASK(blend) & (PD_MASK_RED >> k)))
+        u[k] = cur[k];
+    }
+  }
+  pd_texel_store_bits(fmt, px, u);
+}
+
 // outputs for attachments 1-3 are stored as they are, no blending
 static void write_attachments(struct pd_frag *f, int x, int y, const float *all) {
   const struct StageInfo *fs = f->d->fs;
   const struct PDDrawRequest *r = f->d->r;
-  unsigned i, at = 0;
+  unsigned i, at = 0, off = 0;
 
-  for (i = 0; i < fs->nelems; i++) {
+  for (i = 0; i < fs->nelems; off += fs->elemBytes[i], i++) {
     unsigned rt = fs->elemRT[i], n = fs->elemCount[i] < 4 ? fs->elemCount[i] : 4;
 
     if (rt > 0 && rt < 4 && r->rt[rt].w && (uint32_t)x < r->rt[rt].w && (uint32_t)y < r->rt[rt].h) {
       uint8_t *px = pd_texel_addr(f->d->base + r->rt[rt].off, r->rt[rt].bpr, r->rt[rt].fmt, x, y);
       float col[4];
 
+      if (fs->elemInt[i] && pd_fmt_is_int(r->rt[rt].fmt)) {
+        store_integer(fs, i, f->out + off, r->rt[rt].fmt, r->rtBlend[rt], px);
+        at += fs->elemCount[i];
+        continue;
+      }
       memcpy(col, all + at, n * sizeof(float));
       pad_output(col, n);
 
@@ -722,7 +763,7 @@ static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
   const struct StageInfo *fs = f->d->fs;
   uint8_t *dst = pd_texel_addr(f->d->target, r->tbpr, r->tfmt, x, y);
   float all[PD_MAX_FLOATS], col[4];
-  unsigned n = unpack_result(fs, f->out, all), i, at = 0, cn = 0;
+  unsigned n = unpack_result(fs, f->out, all), i, at = 0, cn = 0, off = 0;
   int has0 = 0;
 
   if (n == 0)
@@ -731,8 +772,12 @@ static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
   write_attachments(f, x, y, all);
 
   // attachment 0 takes the output marked for it; a stage writing only others leaves it alone
-  for (i = 0; i < fs->nelems; i++) {
+  for (i = 0; i < fs->nelems; off += fs->elemBytes[i], i++) {
     if (fs->elemRT[i] == 0) {
+      if (fs->elemInt[i] && pd_fmt_is_int(r->tfmt)) {
+        store_integer(fs, i, f->out + off, r->tfmt, r->blend, dst);
+        return 0;
+      }
       cn = fs->elemCount[i] < 4 ? fs->elemCount[i] : 4;
       memcpy(col, all + at, cn * sizeof(float));
       has0 = 1;

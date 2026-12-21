@@ -129,16 +129,18 @@ static int bind_resources(struct pd_dispatch *c, uint8_t *base) {
 
   for (i = 0; i < si->nparams; i++) {
     unsigned loc = si->ploc[i];
+    const struct PDDrawBuffer *b;
     const void *p;
 
     switch (si->pkind[i]) {
     case PK_BUFFER:
-      if (loc >= PD_CS_BUFS || !c->r->buf[loc].size) {
+      b = pd_compute_buffer(c->r->buf, &c->r->ext, loc);
+      if (!b) {
         logmsg("AIRJITD: compute buffer %u not bound", loc);
         pd_note("buffer %u", loc);
         return PD_ERR_BUFFER;
       }
-      p = base + c->r->buf[loc].off;
+      p = base + b->off;
       break;
     case PK_TEXTURE:
       if (loc >= PD_DRAW_TEXS || !c->texs[loc].data) {

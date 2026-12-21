@@ -2,11 +2,13 @@
 // indium-pd: command queues, buffers and encoders. Encoders keep Metal's bound state and snapshot it
 // into a PD request per draw or dispatch, which runs on the device's thread at commit
 #include "pd.hpp"
+#include "tessellate.hpp"
 
 #include <indium/pd-sync.hpp>
 #include <indium/pd-tile.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +16,7 @@
 #include <ctime>
 
 extern "C" {
+#include "raster.h"
 #include "vulkan/vk.h"
 }
 
@@ -175,6 +178,163 @@ namespace IndiumPD {
 			r.ext.firstVertex = a[2], r.ext.baseInstance = a[3];
 		}
 		return true;
+	}
+
+	static float halfToFloat(uint16_t h) {
+		int e = h >> 10 & 31, m = h & 0x3ff;
+		float v = e == 31 ? (m ? NAN : INFINITY) : e ? std::ldexp((float)(m | 0x400), e - 25) : std::ldexp((float)m, -24);
+
+		return h & 0x8000 ? -v : v;
+	}
+
+	// bytes a job makes for the GPU, kept until the command buffer is done
+	static std::shared_ptr<Buffer> generated(CommandBuffer &cb, size_t size) {
+		auto b = std::make_shared<Buffer>(std::dynamic_pointer_cast<Device>(cb.device()), size, 1);
+
+		cb.keepResource(std::static_pointer_cast<void>(b));
+		return b;
+	}
+
+	static struct PDDrawBuffer wholeBuffer(Buffer &b) {
+		b.didModifyRange({ 0, b.length() });
+		return { PD_STAGE_IN_BUF + 1, b.offset(), (uint32_t)b.length(), 0 };
+	}
+
+	struct PatchDraw {
+		unsigned corners = 0;
+		size_t start = 0, count = 0;
+		// the tessellation factors, and the patch indices when set
+		std::shared_ptr<Buffer> factors, indices;
+		uint32_t factorOff = 0, indexOff = 0;
+		Indium::RenderPipelineDescriptor pipeline;
+	};
+
+	// a patch draw as an indexed one, from the factors as the GPU left them when it runs. False when it draws nothing
+	static bool patchDraw(CommandBuffer &cb, struct PDDrawRequest &r, const PatchDraw &p) {
+		bool ix = p.indices && p.pipeline.tessellationControlPointIndexType != Indium::TessellationControlPointIndexType::None;
+		bool wide = p.pipeline.tessellationControlPointIndexType == Indium::TessellationControlPointIndexType::UInt32;
+		auto step = p.pipeline.tessellationFactorStepFunction;
+		bool perPatch = step == Indium::TessellationFactorStepFunction::PerPatch ||
+		                step == Indium::TessellationFactorStepFunction::PerPatchAndPerInstance;
+		size_t halves = p.corners == 4 ? 6 : 4, end = p.factors->offset() + p.factors->length();
+		Tessellation t;
+
+		pdmtl_sync(p.factorOff, (uint32_t)(end - p.factorOff));
+		if (ix)
+			pdmtl_sync(p.indices->offset(), (uint32_t)p.indices->length());
+		for (size_t i = 0; i < p.count; i++) {
+			size_t id = p.start + i, off = p.factorOff + (perPatch ? id : 0) * halves * 2;
+			uint16_t h[6];
+			float f[6];
+
+			if (off + halves * 2 > end)
+				break;
+			memcpy(h, pdmtl_arena() + off, halves * 2);
+			for (size_t k = 0; k < halves; k++)
+				f[k] = halfToFloat(h[k]);
+			if (ix) {
+				size_t at = p.indexOff + id * (wide ? 4 : 2);
+				uint32_t w = 0;
+				if (at + (wide ? 4 : 2) > p.indices->offset() + p.indices->length())
+					break;
+				memcpy(&w, pdmtl_arena() + at, wide ? 4 : 2);
+				id = w;
+			}
+			tessellate(t, p.corners, f, (uint32_t)id, p.pipeline.tessellationPartitionMode, (float)p.pipeline.maxTessellationFactor,
+			           p.pipeline.tessellationOutputWindingOrder);
+		}
+		if (t.indices.empty())
+			return false;
+
+		auto v = generated(cb, t.vertices.size() * sizeof(t.vertices[0])), i = generated(cb, t.indices.size() * 4);
+		memcpy(v->contents(), t.vertices.data(), v->length());
+		memcpy(i->contents(), t.indices.data(), i->length());
+		r.ext.vbufHigh[PD_STAGE_IN_BUF - PD_DRAW_BUFS] = wholeBuffer(*v);
+		wholeBuffer(*i);
+		r.indexed = 1, r.indexBytes = 4, r.indexOff = i->offset(), r.count = (uint32_t)t.indices.size();
+		return true;
+	}
+
+	// a kernel's stage_in: the region, then every attribute's float and integer lanes for each thread (mslc's
+	// load_attribute reads them)
+	struct StageIn {
+		uint32_t origin[3], width, size[3], height;
+		struct {
+			uint32_t off, stride;
+		} attr[PD_VERTEX_ATTRS];
+		uint32_t pad[2];
+	};
+
+	static void stageIn(CommandBuffer &cb, struct PDComputeRequest &r, const Indium::StageInputOutputDescriptor *d, Indium::Region region) {
+		static const Indium::BufferLayoutDescriptor none {};
+		size_t grid[3], lane = 32, size = sizeof(StageIn) + lane;
+		StageIn h = {};
+
+		for (int k = 0; k < 3; k++)
+			grid[k] = r.threads ? r.grid[k] : r.grid[k] * std::max<uint64_t>(r.tpg[k], 1);
+		if (!region.size.width)
+			region.size = { grid[0], grid[1], grid[2] };
+		h.origin[0] = (uint32_t)region.origin.x, h.origin[1] = (uint32_t)region.origin.y, h.origin[2] = (uint32_t)region.origin.z;
+		h.size[0] = (uint32_t)region.size.width, h.size[1] = (uint32_t)region.size.height, h.size[2] = (uint32_t)region.size.depth;
+		h.width = (uint32_t)grid[0], h.height = (uint32_t)grid[1];
+
+		auto layout = [&](const Indium::AttributeDescriptor &a) -> const Indium::BufferLayoutDescriptor & {
+			auto l = d->layouts.find(a.bufferIndex);
+			return l == d->layouts.end() ? none : l->second;
+		};
+		size_t threads = grid[0] * grid[1] * grid[2];
+		// an attribute nothing describes reads as zeros
+		for (auto &a: h.attr)
+			a.off = sizeof(StageIn);
+		for (auto &a: d ? d->attributes : std::unordered_map<size_t, Indium::AttributeDescriptor> {}) {
+			if (a.first >= PD_VERTEX_ATTRS || a.second.bufferIndex >= PD_CS_BUFS || !pd_vertex_bytes((unsigned)a.second.format))
+				continue;
+			bool constant = layout(a.second).stepFunction == Indium::StepFunction::Constant;
+			h.attr[a.first] = { (uint32_t)size, constant ? 0 : (uint32_t)lane };
+			size += lane * (constant ? 1 : threads);
+		}
+
+		auto b = generated(cb, size);
+		auto out = (uint8_t *)b->contents();
+		memcpy(out, &h, sizeof(h));
+		for (auto &a: d ? d->attributes : std::unordered_map<size_t, Indium::AttributeDescriptor> {}) {
+			unsigned format = (unsigned)a.second.format, bytes = pd_vertex_bytes(format);
+			if (a.first >= PD_VERTEX_ATTRS || a.second.bufferIndex >= PD_CS_BUFS || !bytes)
+				continue;
+			auto &l = layout(a.second);
+			auto &src = r.buf[a.second.bufferIndex];
+			const struct PDDrawBuffer *index = d->indexBufferIndex < PD_CS_BUFS ? &r.buf[d->indexBufferIndex] : nullptr;
+			size_t indexBytes = d->indexType == Indium::IndexType::UInt32 ? 4 : 2, rate = std::max<size_t>(l.stepRate, 1);
+			bool constant = l.stepFunction == Indium::StepFunction::Constant;
+			bool alongX = l.stepFunction == Indium::StepFunction::ThreadPositionInGridX ||
+			              l.stepFunction == Indium::StepFunction::ThreadPositionInGridXIndexed;
+			bool indexed = index && (l.stepFunction == Indium::StepFunction::ThreadPositionInGridXIndexed ||
+			                         l.stepFunction == Indium::StepFunction::ThreadPositionInGridYIndexed);
+
+			if (src.size)
+				pdmtl_sync(src.off, src.size);
+			if (indexed && index->size)
+				pdmtl_sync(index->off, index->size);
+			for (size_t n = 0; n < (constant ? 1 : threads); n++) {
+				uint64_t at = constant ? 0 : alongX ? n % grid[0] : n / grid[0] % grid[1], origin = alongX ? region.origin.x : region.origin.y;
+				float f[4] = { 0, 0, 0, 1 };
+				uint32_t u[4] = { 0, 0, 0, 1 }, i = 0;
+
+				if (indexed) {
+					if ((at + 1) * indexBytes <= index->size)
+						memcpy(&i, pdmtl_arena() + index->off + at * indexBytes, indexBytes);
+					at = i;
+				}
+				if (!constant)
+					at += origin;
+				at = at / rate * l.stride + a.second.offset;
+				if (at + bytes <= src.size)
+					pd_vertex_lanes(format, pdmtl_arena() + src.off + at, f, u);
+				memcpy(out + h.attr[a.first].off + n * lane, f, 16);
+				memcpy(out + h.attr[a.first].off + n * lane + 16, u, 16);
+			}
+		}
+		r.ext.stageIn = wholeBuffer(*b);
 	}
 
 	// an indirect dispatch's threadgroupsPerGrid (MTLDispatchThreadgroupsIndirectArguments) when it runs
@@ -473,10 +633,10 @@ namespace IndiumPD {
 		// LoadAction::Clear, before the pass's first draw
 		static void clear(std::shared_ptr<Texture> t, Indium::ClearColor c) {
 			struct PDDrawTex d;
-			float v[4] = { (float)c.red, (float)c.green, (float)c.blue, (float)c.alpha };
+			double v[4] = { c.red, c.green, c.blue, c.alpha };
 
 			if (t->drawable()) {
-				pdmtl_clear(t->drawable(), v[0], v[1], v[2], v[3]);
+				pdmtl_clear(t->drawable(), (float)v[0], (float)v[1], (float)v[2], (float)v[3]);
 				return;
 			}
 			if (!t->describe(&d))
@@ -496,10 +656,30 @@ namespace IndiumPD {
 			     indexType == Indium::IndexType::UInt32 ? 4 : 2, 0, 0, 0, a, a->offset() + (uint32_t)argOff, b);
 		}
 
+		void setTessellationFactors(std::shared_ptr<Indium::Buffer> buffer, size_t offset) {
+			_factors = asBuffer(buffer), _factorOff = (uint32_t)offset;
+		}
+
+		void drawPatches(size_t start, size_t count, std::shared_ptr<Indium::Buffer> indexBuffer, size_t indexOffset, size_t instances,
+		                 size_t baseInstance) {
+			auto f = _pipeline ? std::dynamic_pointer_cast<Function>(_pipeline->descriptor().vertexFunction) : nullptr;
+			auto p = std::make_shared<PatchDraw>();
+
+			if (!f || !_factors || !(p->corners = f->patch()))
+				return report("patch draw without a patch function or factors", -1);
+			p->start = start, p->count = count, p->factors = _factors, p->factorOff = _factors->offset() + _factorOff;
+			p->indices = asBuffer(indexBuffer), p->pipeline = _pipeline->descriptor();
+			p->indexOff = p->indices ? p->indices->offset() + (uint32_t)indexOffset : 0;
+			draw(Indium::PrimitiveType::Triangle, count, instances, 0, false, 4, 0, 0, (uint32_t)baseInstance, nullptr, 0, nullptr, p);
+		}
+
 	private:
+		std::shared_ptr<Buffer> _factors;
+		uint32_t _factorOff = 0;
+
 		void draw(Indium::PrimitiveType type, size_t count, size_t instances, uint32_t indexOff, bool indexed, uint32_t indexBytes,
 		          uint32_t firstVertex, int32_t baseVertex, uint32_t baseInstance, std::shared_ptr<Buffer> args = nullptr,
-		          uint32_t argOff = 0, std::shared_ptr<Buffer> indices = nullptr) {
+		          uint32_t argOff = 0, std::shared_ptr<Buffer> indices = nullptr, std::shared_ptr<PatchDraw> patches = nullptr) {
 			struct PDDrawRequest r;
 			auto cb = _cb.lock();
 
@@ -603,7 +783,12 @@ namespace IndiumPD {
 			r.viewport[2] = _viewport.width, r.viewport[3] = _viewport.height;
 			r.viewport[4] = _viewport.znear, r.viewport[5] = _viewport.zfar;
 			// the index and argument buffers live until the draw has run, as a command buffer keeps what it uses
-			if (args)
+			if (patches)
+				cb->add([r, patches, buffer = cb.get()]() mutable {
+					if (patchDraw(*buffer, r, *patches))
+						runDraw(r);
+				});
+			else if (args)
 				cb->add([r, args, argOff, indices]() mutable {
 					if (indirectDraw(r, argOff))
 						runDraw(r);
@@ -760,7 +945,7 @@ namespace IndiumPD {
 		}
 		void dispatchThreads(Indium::Size threads, Indium::Size tpg) override { dispatch(threads, tpg, true); }
 		void setImageblockSize(size_t width, size_t height) override { _ib[0] = (uint32_t)width, _ib[1] = (uint32_t)height; }
-		void setStageInRegion(Indium::Region) override {}
+		void setStageInRegion(Indium::Region region) override { _region = region, _regionSet = true; }
 		Indium::DispatchType dispatchType() override { return _type; }
 
 	private:
@@ -787,13 +972,20 @@ namespace IndiumPD {
 				}
 			}
 			memcpy(r.samp, _samp, sizeof(r.samp));
+			// the job runs inside the command buffer, which keeps it
+			auto run = [buffer = cb.get(), pipeline = _pipeline, region = _region, stage = _regionSet || _pipeline->stageInput()](
+			               struct PDComputeRequest &q) {
+				if (stage)
+					stageIn(*buffer, q, pipeline->stageInput() ? &*pipeline->stageInput() : nullptr, region);
+				runCompute(q);
+			};
 			if (args)
-				cb->add([r, args, argOff]() mutable {
+				cb->add([r, args, argOff, run]() mutable {
 					if (indirectDispatch(r, argOff))
-						runCompute(r);
+						run(r);
 				});
 			else
-				cb->add([r]() mutable { runCompute(r); });
+				cb->add([r, run]() mutable { run(r); });
 		}
 
 		std::weak_ptr<CommandBuffer> _cb;
@@ -802,6 +994,8 @@ namespace IndiumPD {
 		Binding _buf[PD_CS_BUFS];
 		std::shared_ptr<Texture> _tex[PD_DRAW_TEXS];
 		uint32_t _samp[16] = {}, _tgmem[4] = {}, _ib[2] = {};
+		Indium::Region _region {};
+		bool _regionSet = false;
 	};
 
 	// blits are byte copies in the arena, done in order with the other jobs
@@ -1180,6 +1374,17 @@ namespace IndiumPD {
 	                  std::shared_ptr<Indium::Buffer> indexBuffer, size_t indexOffset, std::shared_ptr<Indium::Buffer> args, size_t argOff) {
 		if (auto r = tileEncoder(e))
 			r->drawIndirect(type, indexed, indexType, indexBuffer, indexOffset, args, argOff);
+	}
+
+	void setTessellationFactors(std::shared_ptr<Indium::RenderCommandEncoder> e, std::shared_ptr<Indium::Buffer> buffer, size_t offset) {
+		if (auto r = tileEncoder(e))
+			r->setTessellationFactors(buffer, offset);
+	}
+
+	void drawPatches(std::shared_ptr<Indium::RenderCommandEncoder> e, size_t start, size_t count, std::shared_ptr<Indium::Buffer> indexBuffer,
+	                 size_t indexOffset, size_t instances, size_t baseInstance) {
+		if (auto r = tileEncoder(e))
+			r->drawPatches(start, count, indexBuffer, indexOffset, instances, baseInstance);
 	}
 
 	void dispatchIndirect(std::shared_ptr<Indium::ComputeCommandEncoder> e, std::shared_ptr<Indium::Buffer> args, size_t argOff, Indium::Size tpg) {

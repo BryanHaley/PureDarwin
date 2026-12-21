@@ -174,6 +174,9 @@ int pd_fmt_is_int(unsigned fmt);
 uint8_t *pd_texel_addr(const uint8_t *data, uint32_t bpr, unsigned fmt, uint32_t x, uint32_t y);
 void pd_texel_load(unsigned fmt, const uint8_t *px, float out[4]);
 void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]);
+// integer texels as 32 bit integers, floats lose bits above 2^24
+void pd_texel_load_bits(unsigned fmt, const uint8_t *px, uint32_t out[4]);
+void pd_texel_store_bits(unsigned fmt, uint8_t *px, const uint32_t in[4]);
 void pd_tex_bind(struct PDTex *t, uint8_t *base, const struct PDDrawTex *desc);
 // with the levels and slices a layout describes (NULL or unset: level 0 only)
 void pd_tex_bind_layout(struct PDTex *t, uint8_t *base, const struct PDDrawTex *desc, const struct PDTexLayout *l);

@@ -12,4 +12,8 @@
 // blended into the target
 int pd_run_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t bsize, uint32_t serial);
 
+// an MTLVertexFormat's size, 0 for one that isn't handled, and its four lanes as floats and as integer bits
+unsigned pd_vertex_bytes(unsigned fmt);
+void pd_vertex_lanes(unsigned fmt, const uint8_t *p, float *f, uint32_t *u);
+
 #endif

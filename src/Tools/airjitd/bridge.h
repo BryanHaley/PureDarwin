@@ -14,10 +14,14 @@
 #define PD_BRIDGE_REQ 0x100u
 
 #define PD_DRAW_BUFS 16
-#define PD_METAL_BUFS 31
+// Metal's 31 slots, and the generated stage inputs
+#define PD_METAL_BUFS 32
 #define PD_DRAW_HIGH_BUFS (PD_METAL_BUFS - PD_DRAW_BUFS)
 #define PD_DRAW_TEXS 16
 #define PD_CS_BUFS 31
+// the slot mslc's functions read generated inputs from: a tessellated vertex's position in its patch and patch id,
+// or a kernel's stage_in attributes
+#define PD_STAGE_IN_BUF 31
 
 enum {
   PD_JOB_LEGACY_COMPUTE = 0,
@@ -145,6 +149,7 @@ struct PDDrawExt {
 struct PDComputeExt {
   uint32_t magic, size;
   struct PDTexLayout texLayout[PD_DRAW_TEXS];
+  struct PDDrawBuffer stageIn;
 };
 
 // a draw at PD_BRIDGE_REQ: both stage metallibs, the bound buffers, the indices and the target
@@ -190,7 +195,18 @@ static inline const struct PDDrawBuffer *pd_draw_high_buffers(const struct PDDra
 }
 
 static inline const struct PDComputeExt *pd_compute_ext(const struct PDComputeExt *x) {
-  return x->magic == PD_EXT_MAGIC && x->size == sizeof(struct PDComputeExt) ? x : 0;
+  return x->magic == PD_EXT_MAGIC && (x->size == offsetof(struct PDComputeExt, stageIn) || x->size == sizeof(*x)) ? x : 0;
+}
+
+// buffer slot loc of a compute or tile request, 0 when unbound
+static inline const struct PDDrawBuffer *pd_compute_buffer(const struct PDDrawBuffer *buf, const struct PDComputeExt *ext,
+                                                           unsigned loc) {
+  const struct PDComputeExt *x = pd_compute_ext(ext);
+  const struct PDDrawBuffer *b = loc < PD_CS_BUFS ? &buf[loc] : 0;
+
+  if (loc == PD_STAGE_IN_BUF && x && x->size == sizeof(*x))
+    b = &x->stageIn;
+  return b && b->size ? b : 0;
 }
 
 // samp[] words (sel 257 type 3: bit 31 normalized, bits 0/2 min/mag linear, addressing at 8/12/16) carry this

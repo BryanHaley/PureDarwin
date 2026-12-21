@@ -597,6 +597,26 @@ static int loads_pointers(LLVMModuleRef mod) {
   return 0;
 }
 
+static void run_pass(LLVMModuleRef mod, const char *pass) {
+  LLVMPassBuilderOptionsRef o = LLVMCreatePassBuilderOptions();
+  LLVMErrorRef err = LLVMRunPasses(mod, pass, 0, o);
+
+  LLVMDisposePassBuilderOptions(o);
+  if (err) {
+    char *m = LLVMGetErrorMessage(err);
+    logmsg("AIRJITD: %s failed: %s", pass, m);
+    LLVMDisposeErrorMessage(m);
+  }
+}
+
+// the library's functions fn doesn't use go: one may need something the runtime lacks
+static void drop_others(LLVMModuleRef mod, LLVMValueRef fn) {
+  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f))
+    if (f != fn && !LLVMIsDeclaration(f))
+      LLVMSetLinkage(f, LLVMInternalLinkage);
+  run_pass(mod, "globaldce");
+}
+
 static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct StageInfo *si) {
   struct pd_object obj = { 0 };
   char key[PD_CACHE_KEY];
@@ -637,6 +657,7 @@ static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct
   }
   param_layout(si, fn);
   bind_params(si, mod, fn);
+  drop_others(mod, fn);
   air_const_samplers(mod);
   flags = define_air(mod);
   si->usesDeriv = (flags & AIR_USES_DERIV) != 0;
@@ -647,17 +668,7 @@ static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct
   build_wrapper(ctx, mod, fn, si->nparams, si);
 
   // only inlining: no pass that could change a floating point result
-  {
-    LLVMPassBuilderOptionsRef o = LLVMCreatePassBuilderOptions();
-    LLVMErrorRef err = LLVMRunPasses(mod, "always-inline", 0, o);
-
-    LLVMDisposePassBuilderOptions(o);
-    if (err) {
-      char *m = LLVMGetErrorMessage(err);
-      logmsg("AIRJITD: inlining failed: %s", m);
-      LLVMDisposeErrorMessage(m);
-    }
-  }
+  run_pass(mod, "always-inline");
 
   // a stage that calls through this run's addresses would not link in the next
   if ((rc = jit_module(ctx, mod, "pd_wrap", &addr, cache && !(flags & AIR_ABSOLUTE) ? &obj : 0))) {

@@ -1,0 +1,44 @@
+--- a/private-include/Metal/MTLComputeCommandEncoderInternal.h	2026-12-21 15:15:46.318807560 -0800
++++ b/private-include/Metal/MTLComputeCommandEncoderInternal.h	2026-12-21 15:15:46.518890799 -0800
+@@ -22,6 +22,8 @@
+ @interface MTLComputeCommandEncoderInternal : NSObject <MTLComputeCommandEncoder>
+ 
+ #if DARLING_METAL_ENABLED
++@property(readonly) std::shared_ptr<Indium::ComputeCommandEncoder> encoder;
++
+ - (instancetype)initWithEncoder: (std::shared_ptr<Indium::ComputeCommandEncoder>)encoder
+                          device: (id<MTLDevice>)device;
+ #endif
+--- a/src/Metal/MTLComputeCommandEncoder.mm	2026-12-21 15:15:46.325926905 -0800
++++ b/src/Metal/MTLComputeCommandEncoder.mm	2026-12-21 15:16:01.805624949 -0800
+@@ -181,6 +181,7 @@
+ 	std::shared_ptr<Indium::ComputeCommandEncoder> _encoder;
+ }
+ 
++@synthesize encoder = _encoder;
+ @synthesize device = _device;
+ @synthesize label = _label;
+ 
+--- a/src/Metal/MTLComputePipeline.mm	2026-12-21 15:15:46.327718699 -0800
++++ b/src/Metal/MTLComputePipeline.mm	2026-12-21 15:15:46.518672341 -0800
+@@ -8,6 +8,11 @@
+ #import <Metal/MTLDevice.h>
+ #import <Metal/stubs.h>
+ 
++#if DARLING_METAL_ENABLED
++// MetalExtras.mm
++std::optional<Indium::StageInputOutputDescriptor> PDStageInput(MTLStageInputOutputDescriptor* descriptor);
++#endif
++
+ @implementation MTLComputePipelineDescriptor
+ 
+ #if DARLING_METAL_ENABLED
+@@ -127,7 +132,7 @@
+ 		static_cast<bool>(_threadGroupSizeIsMultipleOfThreadExecutionWidth),
+ 		_maxTotalThreadsPerThreadgroup,
+ 		_maxCallStackDepth,
+-		std::nullopt, // TODO
++		PDStageInput(_stageInputDescriptor),
+ 		{}, // TODO
+ 		static_cast<bool>(_supportIndirectCommandBuffers),
+ 		{}, // TODO
