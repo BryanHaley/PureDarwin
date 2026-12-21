@@ -95,6 +95,8 @@ struct StageInfo {
   // a fragment output that is the depth (air.depth)
   int writesDepth;
   int usesDeriv, readsDest, usesQuad, usesBarrier, usesLod;
+  // reads a pointer or texture handle from memory, so it can reach resources the job does not bind
+  int loadsPointers;
 };
 
 struct StageInfo *pd_stage(uint32_t id);

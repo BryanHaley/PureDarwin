@@ -9,6 +9,7 @@
 #include "airjitd.h"
 #include "compute.h"
 #include "raster.h"
+#include "stage.h"
 #include "tile.h"
 #ifdef AIRJITD_OPENGL
 #include "opengl/gl.h"
@@ -197,9 +198,14 @@ int pd_exec_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t size, uint32_t
       (rc = ready(r->ffn, base + r->fmOff, r->fmSize, "fragment stage")))
     return rc;
 #ifdef AIRJITD_VULKAN
+  int any = pd_stage(r->vfn)->loadsPointers || pd_stage(r->ffn)->loadsPointers;
+  if (any)
+    pd_vk_sync_all();
   before_cpu_draw(r);
   rc = pd_run_draw(r, base, size, serial);
   after_cpu_draw(r);
+  if (any)
+    pd_vk_dirty(0, UINT32_MAX);
 #ifdef AIRJITD_OPENGL
   if (!rc) pd_gl_dirty(0, UINT32_MAX);
 #endif
@@ -253,9 +259,14 @@ int pd_exec_compute(struct PDComputeRequest *r, uint8_t *base, uint32_t size, pd
   if ((rc = ready(r->fn, base + r->mOff, r->mSize, "kernel")))
     return rc;
 #ifdef AIRJITD_VULKAN
+  int any = pd_stage(r->fn)->loadsPointers;
+  if (any)
+    pd_vk_sync_all();
   before_cpu_compute(r->buf, r->tex, pd_compute_ext(&r->ext), 0);
   rc = pd_run_compute(r, base, size);
   after_cpu_compute(r->buf, r->tex, pd_compute_ext(&r->ext), 0);
+  if (any)
+    pd_vk_dirty(0, UINT32_MAX);
 #ifdef AIRJITD_OPENGL
   if (!rc) pd_gl_dirty(0, UINT32_MAX);
 #endif

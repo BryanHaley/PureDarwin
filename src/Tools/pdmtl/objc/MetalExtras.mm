@@ -1763,10 +1763,9 @@ typedef struct {
   uint64_t impl;
 } PDResourceID;
 
-// no bindless: an ID names the object, but shaders can't reach it through one
 @implementation MTLSamplerStateInternal (PDSparse)
 - (PDResourceID)gpuResourceID {
-  return (PDResourceID){(uint64_t)(uintptr_t)self};
+  return (PDResourceID){IndiumPD::resourceID(self.state)};
 }
 @end
 
@@ -1784,7 +1783,7 @@ typedef struct {
   return 0;
 }
 - (PDResourceID)gpuResourceID {
-  return (PDResourceID){(uint64_t)(uintptr_t)self};
+  return (PDResourceID){IndiumPD::resourceID(self.texture)};
 }
 - (id)rootResource {
   return nil;

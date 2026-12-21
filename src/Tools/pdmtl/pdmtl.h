@@ -96,6 +96,13 @@ uint32_t pdmtl_try_alloc(size_t len);
 // hands a pdmtl_try_alloc block back: the next allocation it is big enough for takes it again
 void pdmtl_release(uint32_t off, size_t len);
 void pdmtl_fn_ref(const struct pdmtl_fn *fn, uint32_t *id, uint32_t *off, uint32_t *size);
+// what a shader holds for a texture or sampler it reads from a buffer (an MTLResourceID), pdmtl_handle_bytes long
+#define PDMTL_HANDLE_MAX 512
+struct PDDrawTex;
+struct PDTexLayout;
+size_t pdmtl_handle_bytes(void);
+void pdmtl_tex_handle(void *out, const struct PDDrawTex *t, const struct PDTexLayout *l);
+void pdmtl_sampler_handle(void *out, uint32_t flags);
 int pdmtl_exec_compute(void *req);
 int pdmtl_exec_draw(void *req);
 int pdmtl_exec_tile(void *req);

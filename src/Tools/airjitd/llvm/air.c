@@ -850,7 +850,8 @@ static int air_texture_rw(struct air_fn *a) {
   coord = air_param(a, 1);
   args[0] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 0), ptr, "");
   args[1] = LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 0), i32, "");
-  args[2] = LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 1), i32, "");
+  // 1D and buffer textures take one coordinate
+  args[2] = lane_count(LLVMTypeOf(coord)) > 1 ? LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 1), i32, "") : air_int(a, 0);
   args[3] = three && lane_count(LLVMTypeOf(coord)) > 2 ? LLVMBuildZExtOrBitCast(a->b, air_lane(a, coord, 2), i32, "") : air_int(a, 0);
   if ((cube || array) && k < a->np)
     args[3] = air_as_i32(a, air_param(a, k++));
@@ -858,7 +859,8 @@ static int air_texture_rw(struct air_fn *a) {
     args[3] = LLVMBuildAdd(a->b, LLVMBuildMul(a->b, air_as_i32(a, air_param(a, k++)), air_int(a, 6), ""), args[3], "");
   if (write && k < a->np)
     col = air_param(a, k++);
-  args[4] = k < a->np && is_int_type(LLVMTypeOf(air_param(a, k))) && !is_vector(LLVMTypeOf(air_param(a, k)))
+  // a buffer texture's last argument is its access, it has no levels
+  args[4] = strncmp(ty, "buffer", 6) && k < a->np && is_int_type(LLVMTypeOf(air_param(a, k))) && !is_vector(LLVMTypeOf(air_param(a, k)))
               ? air_as_i32(a, air_param(a, k))
               : air_int(a, 0);
 

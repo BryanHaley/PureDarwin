@@ -852,6 +852,20 @@ uint32_t pdmtl_alloc(size_t len) {
   return alloc(len, "raw allocation");
 }
 
+size_t pdmtl_handle_bytes(void) {
+  return sizeof(struct PDTex);
+}
+
+void pdmtl_tex_handle(void *out, const struct PDDrawTex *t, const struct PDTexLayout *l) {
+  pd_tex_bind_layout((struct PDTex *)out, arena, t, l);
+}
+
+void pdmtl_sampler_handle(void *out, uint32_t flags) {
+  struct PDSampler s = { PD_SAMPLER_MAGIC, flags };
+
+  memcpy(out, &s, sizeof s);
+}
+
 void pdmtl_fn_ref(const struct pdmtl_fn *fn, uint32_t *id, uint32_t *off, uint32_t *size) {
   *id = fn->id, *off = fn->off, *size = fn->size;
 }

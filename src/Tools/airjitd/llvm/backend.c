@@ -588,6 +588,15 @@ static int load_cached(uint32_t id, const char *key, struct StageInfo *si) {
   return 0;
 }
 
+static int loads_pointers(LLVMModuleRef mod) {
+  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f))
+    for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(f); b; b = LLVMGetNextBasicBlock(b))
+      for (LLVMValueRef i = LLVMGetFirstInstruction(b); i; i = LLVMGetNextInstruction(i))
+        if (LLVMGetInstructionOpcode(i) == LLVMLoad && LLVMGetTypeKind(LLVMTypeOf(i)) == LLVMPointerTypeKind)
+          return 1;
+  return 0;
+}
+
 static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct StageInfo *si) {
   struct pd_object obj = { 0 };
   char key[PD_CACHE_KEY];
@@ -634,6 +643,7 @@ static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct
   si->usesLod = (flags & AIR_USES_LOD) != 0;
   si->usesQuad = (flags & AIR_USES_QUAD) != 0;
   si->usesBarrier = (flags & AIR_USES_BARRIER) != 0;
+  si->loadsPointers = loads_pointers(mod);
   build_wrapper(ctx, mod, fn, si->nparams, si);
 
   // only inlining: no pass that could change a floating point result

@@ -40,6 +40,9 @@ namespace IndiumPD {
 		std::function<void(const uint8_t *bytes, size_t bytesPerRow)> push;
 	};
 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link);
+	// an MTLResourceID: what a shader reading the texture or sampler from a buffer holds for it
+	uint64_t resourceID(std::shared_ptr<Indium::Texture> texture);
+	uint64_t resourceID(std::shared_ptr<Indium::SamplerState> sampler);
 	size_t tightRowBytes(Indium::PixelFormat format, size_t width);
 
 	// function constants: what a function declares (MSL type name) and a library function with values set

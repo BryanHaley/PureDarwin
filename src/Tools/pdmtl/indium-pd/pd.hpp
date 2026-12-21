@@ -64,7 +64,8 @@ namespace IndiumPD {
 		void *contents() override;
 		// managed storage: what the app wrote, the only bytes the GPU executor takes as changed
 		void didModifyRange(Indium::Range<size_t> range) override;
-		uint64_t gpuAddress() override { return _off; }
+		// the CPU path reads pointers stored in buffers as they are
+		uint64_t gpuAddress() override { return (uint64_t)(uintptr_t)(pdmtl_arena() + _off); }
 		uint32_t offset() const { return _off; }
 
 	private:
@@ -130,6 +131,8 @@ namespace IndiumPD {
 		uint32_t offset() const { return _off; }
 		uint32_t totalBytes() const { return (uint32_t)_total; }
 		struct pdmtl_drawable *drawable() const { return _drawable; }
+		// 0 when the CPU path cannot read it through a buffer
+		uint64_t resourceID();
 		// an IOSurface the texture mirrors, null for ordinary textures
 		std::shared_ptr<SurfaceLink> surfaceLink() const { return _link; }
 		std::shared_ptr<Texture> surfaceOwner();
@@ -146,6 +149,7 @@ namespace IndiumPD {
 		std::shared_ptr<Texture> _parent; // a view keeps the bytes it shows alive
 		std::shared_ptr<void> _backing;
 		bool _cpuWritten = false;
+		std::unique_ptr<uint8_t[]> _handle;
 		size_t plan(const Indium::TextureDescriptor &desc);
 		size_t _levels = 1, _slices = 1, _sliceBytes = 0, _total = 0;
 		uint32_t _levelOff[PD_TEX_LEVELS] = {};
@@ -157,10 +161,12 @@ namespace IndiumPD {
 		std::shared_ptr<Indium::Device> device() override;
 		// the kext's sampler flags word (airjitd texture.c, bridge.h)
 		uint32_t flags() const { return _flags; }
+		uint64_t resourceID();
 
 	private:
 		std::weak_ptr<Device> _device;
 		uint32_t _flags;
+		uint32_t _handle[2] = {};
 	};
 
 	class DepthStencilState: public Indium::DepthStencilState {

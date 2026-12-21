@@ -864,6 +864,35 @@ namespace IndiumPD {
 		                                 b, true);
 	}
 
+	uint64_t Texture::resourceID() {
+		struct PDDrawTex d;
+		struct PDTexLayout l;
+
+		if (!_handle) {
+			if (!describe(&d) || pdmtl_handle_bytes() > PDMTL_HANDLE_MAX)
+				return 0;
+			layout(&l);
+			_handle.reset(new uint8_t[PDMTL_HANDLE_MAX]());
+			pdmtl_tex_handle(_handle.get(), &d, &l);
+		}
+		return (uint64_t)(uintptr_t)_handle.get();
+	}
+
+	uint64_t SamplerState::resourceID() {
+		pdmtl_sampler_handle(_handle, _flags);
+		return (uint64_t)(uintptr_t)_handle;
+	}
+
+	uint64_t resourceID(std::shared_ptr<Indium::Texture> texture) {
+		auto t = std::dynamic_pointer_cast<Texture>(texture);
+		return t ? t->resourceID() : 0;
+	}
+
+	uint64_t resourceID(std::shared_ptr<Indium::SamplerState> sampler) {
+		auto s = std::dynamic_pointer_cast<SamplerState>(sampler);
+		return s ? s->resourceID() : 0;
+	}
+
 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link) {
 		auto t = std::dynamic_pointer_cast<Texture>(texture);
 

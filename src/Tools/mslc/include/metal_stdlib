@@ -1482,6 +1482,8 @@ template <class T, access A = access::read, memory_coherence __MC = memory_coher
   uint get_width() const {
     return __pd_width_buf(__h);
   }
+  void fence() const {
+  }
 };
 
 // multisampled textures in Apple's shapes (read: coordinate, sample, access). air2spv has no multisampled images

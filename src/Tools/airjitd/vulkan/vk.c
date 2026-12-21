@@ -4442,7 +4442,10 @@ static int vk_clear_locked(const struct PDDrawTex *t, const float *value, uint32
     return 0;
   for (unsigned i = 0; i < MAX_RESIDENT; i++) {
     struct resident *s = &residents[i];
-    if (s->live && s->kind != RES_BUF && s->off == t->off && s->im.t.w == t->w && s->im.t.h == t->h && s->im.t.fmt == t->fmt)
+    // only an image of exactly these bytes: a bigger one left from a freed texture can be dropped by a write to
+    // what now sits in its other bytes
+    if (s->live && s->kind != RES_BUF && s->off == t->off && s->size == t->bpr * t->h && s->im.t.w == t->w &&
+        s->im.t.h == t->h && s->im.t.fmt == t->fmt)
       r = s;
   }
   if (!r)
