@@ -3261,6 +3261,8 @@ static void restart_point(void) {
   _longjmp(job_fail, 2);
 }
 static uint64_t job_mark;
+// small buffers bound out of the batch's staging blocks, new pieces and reused ones
+static uint64_t small_binds;
 static uint64_t spool_mark(void);
 
 // what the current arena holds: unchanged since the job began means the job has bound nothing in this batch yet
@@ -3271,7 +3273,7 @@ static uint64_t arena_mark(void) {
   for (unsigned i = 0; i < HBLOCKS; i++) {
     m += hblocks[cur_arena][i].used;
   }
-  return m + spool_mark();
+  return m + spool_mark() + small_binds;
 }
 
 // a second of jobs, summed for the once-a-second line
@@ -4094,6 +4096,7 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
     }
     if (!synced)
       pd_vk_last.buffer_overlap_us += now_us() - overlap_ts;
+    small_binds++;
     // these buffers are immutable to the GPU, so the same bridge range with the same bytes in this arena
     // binds its old staging range again
     uint64_t key = ((uint64_t)off << 32) | size;
