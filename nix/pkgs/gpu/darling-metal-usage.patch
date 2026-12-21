@@ -1,0 +1,23 @@
+--- a/src/Metal/MTLTexture.mm
++++ b/src/Metal/MTLTexture.mm
+@@ -8,6 +8,10 @@
+ #import <Metal/MTLPixelFormatInternal.h>
+ #import <Metal/MTLTypesInternal.h>
+ 
++#if DARLING_METAL_ENABLED
++#include <indium/pd-sync.hpp>
++#endif
++
+ // bytes per pixel of the uncompressed formats, 0 for the rest
+ static size_t pixelSize(MTLPixelFormat f)
+ {
+@@ -148,8 +152,7 @@
+ 
+ - (MTLTextureUsage)usage
+ {
+-	// TODO
+-	return MTLTextureUsageUnknown;
++	return (MTLTextureUsage)IndiumPD::textureUsage(_texture);
+ }
+ 
+ - (BOOL)allowGPUOptimizedContents

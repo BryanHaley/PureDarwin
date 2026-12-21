@@ -133,6 +133,7 @@ namespace IndiumPD {
 		struct pdmtl_drawable *drawable() const { return _drawable; }
 		// 0 when the CPU path cannot read it through a buffer
 		uint64_t resourceID();
+		Indium::TextureUsage usage() const { return _desc.usage; }
 		// an IOSurface the texture mirrors, null for ordinary textures
 		std::shared_ptr<SurfaceLink> surfaceLink() const { return _link; }
 		std::shared_ptr<Texture> surfaceOwner();

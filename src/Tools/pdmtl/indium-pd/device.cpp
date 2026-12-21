@@ -893,6 +893,11 @@ namespace IndiumPD {
 		return s ? s->resourceID() : 0;
 	}
 
+	Indium::TextureUsage textureUsage(std::shared_ptr<Indium::Texture> texture) {
+		auto t = std::dynamic_pointer_cast<Texture>(texture);
+		return t ? t->usage() : Indium::TextureUsage::Unknown;
+	}
+
 	bool linkSurface(std::shared_ptr<Indium::Texture> texture, std::shared_ptr<SurfaceLink> link) {
 		auto t = std::dynamic_pointer_cast<Texture>(texture);
 

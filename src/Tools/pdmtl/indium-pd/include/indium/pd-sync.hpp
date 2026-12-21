@@ -43,6 +43,8 @@ namespace IndiumPD {
 	// an MTLResourceID: what a shader reading the texture or sampler from a buffer holds for it
 	uint64_t resourceID(std::shared_ptr<Indium::Texture> texture);
 	uint64_t resourceID(std::shared_ptr<Indium::SamplerState> sampler);
+	// the usage the texture was made with
+	Indium::TextureUsage textureUsage(std::shared_ptr<Indium::Texture> texture);
 	size_t tightRowBytes(Indium::PixelFormat format, size_t width);
 
 	// function constants: what a function declares (MSL type name) and a library function with values set
