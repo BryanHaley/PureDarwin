@@ -1028,13 +1028,16 @@ static int vk_init(void) {
   // only what the translated shaders may declare
   {
     VkPhysicalDeviceFeatures want = { 0 };
-    int demote = f13.shaderDemoteToHelperInvocation;
+    int demote = f13.shaderDemoteToHelperInvocation, nonuniform_sampled, nonuniform_storage;
 
     want.shaderStorageImageWriteWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat;
     want.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageReadWithoutFormat;
     want.independentBlend = f2.features.independentBlend;
     want.sampleRateShading = f2.features.sampleRateShading;
     want.shaderStorageImageArrayDynamicIndexing = lim.dyn_image_index;
+    want.shaderSampledImageArrayDynamicIndexing = f2.features.shaderSampledImageArrayDynamicIndexing;
+    nonuniform_sampled = f12.shaderSampledImageArrayNonUniformIndexing;
+    nonuniform_storage = f12.shaderStorageImageArrayNonUniformIndexing;
     want.imageCubeArray = lim.cube_array, want.depthClamp = lim.depth_clamp, want.depthBiasClamp = lim.bias_clamp;
     want.textureCompressionBC = f2.features.textureCompressionBC;
     // ASTC as MoltenVK offers it on an Apple family GPU: Turnip (Adreno) and others decode it; without it new_img_l
@@ -1043,6 +1046,8 @@ static int vk_init(void) {
     want.samplerAnisotropy = f2.features.samplerAnisotropy;
     f2.features = want;
     f12 = (VkPhysicalDeviceVulkan12Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    f12.shaderSampledImageArrayNonUniformIndexing = nonuniform_sampled;
+    f12.shaderStorageImageArrayNonUniformIndexing = nonuniform_storage;
     f13 = (VkPhysicalDeviceVulkan13Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     f13.shaderDemoteToHelperInvocation = (VkBool32)demote;
     f13.pipelineCreationCacheControl = lim.cache_control;
@@ -1052,6 +1057,8 @@ static int vk_init(void) {
     f11 = (VkPhysicalDeviceVulkan11Features){ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
     f11.shaderDrawParameters = lim.draw_params;
     f11.pNext = p2.properties.apiVersion >= VK_API_VERSION_1_3 ? (void *)&f13 : lim.bresenham ? (void *)&lr : 0;
+    if (p2.properties.apiVersion >= VK_API_VERSION_1_2)
+      f12.pNext = f11.pNext, f11.pNext = &f12;
     f2.pNext = &f11;
   }
 
@@ -4803,7 +4810,8 @@ static VkDescriptorSetLayout set_layout(const struct a2s_reflect *r, VkShaderSta
   for (unsigned i = 0; i < r->nres; i++) {
     memset(&b[i], 0, sizeof(b[i]));
     b[i].binding = r->res[i].binding, b[i].descriptorType = desc_type(&r->res[i]);
-    b[i].descriptorCount = r->res[i].levels ? r->res[i].levels : 1, b[i].stageFlags = stages;
+    b[i].descriptorCount = r->res[i].levels ? r->res[i].levels : r->res[i].count ? r->res[i].count : 1;
+    b[i].stageFlags = stages;
   }
   ci.bindingCount = r->nres, ci.pBindings = b;
   CK(vkCreateDescriptorSetLayout(dev, &ci, 0, &l));
@@ -5159,7 +5167,18 @@ static void bind_stage(struct stage_res *s, uint8_t *base, uint32_t bsize, const
     uint64_t tk = now_us();
     unsigned kind = r->kind == A2S_RES_BUFFER ? 0 : r->kind == A2S_RES_TEXTURE ? (r->texel ? 1 : 2) : 3;
 
-    bind_stage_one(s, r, base, bsize, bufs, nb, texs, samp, written, nwritten, wmaps, wsrc, layouts);
+    if (r->count) {
+      // an array of textures or samplers: each element is bound as the one at its own index
+      struct a2s_resource e = *r;
+
+      if (r->metal + r->count > 16)
+        decline("an array of %u textures or samplers from %u", r->count, r->metal);
+      e.count = 0;
+      for (unsigned k = 0; k < r->count; k++, e.metal++)
+        bind_stage_one(s, &e, base, bsize, bufs, nb, texs, samp, written, nwritten, wmaps, wsrc, layouts);
+    } else {
+      bind_stage_one(s, r, base, bsize, bufs, nb, texs, samp, written, nwritten, wmaps, wsrc, layouts);
+    }
     bind_kind_us[kind] += now_us() - tk, bind_kind_n[kind]++;
   }
 }
@@ -5331,7 +5350,7 @@ static uint64_t dset_hash(struct stage_res *s, VkDescriptorSetLayout layout) {
   for (unsigned i = 0; i < s->r->nres; i++) {
     const struct a2s_resource *r = &s->r->res[i];
     VkDescriptorType type = desc_type(r);
-    unsigned count = r->levels ? r->levels : 1;
+    unsigned count = r->levels ? r->levels : r->count ? r->count : 1;
 
     h = dset_hash_word(h, r->binding);
     h = dset_hash_word(h, type);
@@ -5350,7 +5369,7 @@ static uint64_t dset_hash(struct stage_res *s, VkDescriptorSetLayout layout) {
       if (!im)
         decline("attachment %u not bound", r->metal);
       for (unsigned k = 0; k < count && k < 16; k++) {
-        VkImageView view = im->v;
+        VkImageView view = r->count && s->imgs[r->metal + k] ? s->imgs[r->metal + k]->v : im->v;
         if (r->levels && im->lv[k])
           view = im->lv[k];
         else if (r->levels && k)
@@ -5359,8 +5378,8 @@ static uint64_t dset_hash(struct stage_res *s, VkDescriptorSetLayout layout) {
         h = dset_hash_word(h, VK_IMAGE_LAYOUT_GENERAL);
       }
     } else {
-      VkSampler sampler = r->kind == A2S_RES_SAMPLER ? s->samp[r->metal] : s->samp[16 + r->metal];
-      h = dset_hash_word(h, (uintptr_t)sampler);
+      for (unsigned k = 0; k < count; k++)
+        h = dset_hash_word(h, (uintptr_t)(r->kind == A2S_RES_SAMPLER ? s->samp[r->metal + k] : s->samp[16 + r->metal]));
     }
   }
   return h ? h : 1;
@@ -5413,10 +5432,23 @@ static VkDescriptorSet fill_set(struct stage_res *s, VkDescriptorSetLayout l) {
             lv[n][k].imageView = s->scratch->v;
         }
         w[n].descriptorCount = r->levels, w[n].pImageInfo = lv[n];
+      } else if (r->count) {
+        for (unsigned k = 0; k < r->count; k++) {
+          lv[n][k] = ii[n];
+          if (!s->imgs[r->metal + k])
+            decline("texture %u not bound", r->metal + k);
+          lv[n][k].imageView = s->imgs[r->metal + k]->v;
+        }
+        w[n].descriptorCount = r->count, w[n].pImageInfo = lv[n];
       }
     } else {
       ii[n].sampler = r->kind == A2S_RES_SAMPLER ? s->samp[r->metal] : s->samp[16 + r->metal];
       w[n].pImageInfo = &ii[n];
+      if (r->count) {
+        for (unsigned k = 0; k < r->count; k++)
+          lv[n][k] = ii[n], lv[n][k].sampler = s->samp[r->metal + k];
+        w[n].descriptorCount = r->count, w[n].pImageInfo = lv[n];
+      }
     }
     n++;
   }

@@ -427,17 +427,26 @@ struct Desc {
       return;
     }
 
+    // array<texture2d<float>, 4> and array<sampler, 4>: that many handles from the attribute's index on
+    unsigned count = 1;
+    if (auto *as = dyn_cast_or_null<ClassTemplateSpecializationDecl>(t->getAsRecordDecl());
+        as && as->getName() == "array" && as->getTemplateArgs().size() == 2) {
+      count = (unsigned)as->getTemplateArgs()[1].getAsIntegral().getZExtValue();
+      t = as->getTemplateArgs()[0].getAsType();
+    }
+
     if (has_attr(p, "texture", &a)) {
       auto *cs = dyn_cast_or_null<ClassTemplateSpecializationDecl>(t->getAsRecordDecl());
       static const char *const acc[] = { "sample", "read", "write", "read_write" };
       unsigned ac = 0;
       std::string tn = cs ? texture_name(cs, &ac) : tname(t);
-      out += "P|" + is + "|texture|" + std::to_string(attr_int(a)) + "|" + tn + "|" + acc[ac & 3] + "|" + name + "\n";
+      out += "P|" + is + "|texture|" + std::to_string(attr_int(a)) + "|" + tn + "|" + acc[ac & 3] + "|" + name + "|" +
+             std::to_string(count) + "\n";
       return;
     }
 
     if (has_attr(p, "sampler", &a)) {
-      out += "P|" + is + "|sampler|" + std::to_string(attr_int(a)) + "|" + name + "\n";
+      out += "P|" + is + "|sampler|" + std::to_string(attr_int(a)) + "|" + name + "|" + std::to_string(count) + "\n";
       return;
     }
 

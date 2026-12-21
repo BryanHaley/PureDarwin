@@ -41,6 +41,10 @@ struct handle {
   // samplers addressing texels: a constexpr one says so itself, a bound one through a spec constant
   int pixel_const;
   uint32_t pixel_spec;
+  // arrays of textures or samplers: var is the array of count, an element is a pointer into arr at index k
+  uint32_t count, arr, k;
+  // an element picked by an index that may differ between threads
+  int nonuniform;
 };
 
 #define MAX_ROOTS 64
@@ -124,6 +128,12 @@ struct a2s {
   uint32_t ib_spec, ib_w;
   // kernel: workgroup size spec composite and the grid in push constants
   uint32_t wg_size;
+  // texture and sampler handles stored to function memory, for loads that read them back
+  struct {
+    struct aptr p;
+    struct handle h;
+  } hmem[16];
+  int nhmem;
 };
 
 enum { VK_ID = 1, VK_PTR, VK_HANDLE, VK_AGG };

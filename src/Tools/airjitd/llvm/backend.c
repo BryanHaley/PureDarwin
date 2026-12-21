@@ -619,6 +619,13 @@ static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct
   if ((rc = result_layout(si, LLVMGetReturnType(LLVMGlobalGetValueType(fn)))))
     return rc;
 
+  // arrays of textures or samplers run only on Vulkan
+  for (unsigned i = 0; i < si->nparams; i++) {
+    if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetParam(fn, i))) == LLVMArrayTypeKind) {
+      logmsg("AIRJITD: '%s' takes an array of textures or samplers, the cpu path has none", lib->entry);
+      return PD_ERR_BAD_FUNCTION;
+    }
+  }
   param_layout(si, fn);
   bind_params(si, mod, fn);
   air_const_samplers(mod);

@@ -37,6 +37,8 @@ struct a2s_resource {
   uint32_t spec_id;
   // samplers a depth comparison uses
   uint32_t compare;
+  // an array<texture2d<float>, count> or array<sampler, count> from metal on
+  uint32_t count;
   // written float textures: the id of the bool spec constant 48 + metal (normalized format), 0 none
   uint32_t unorm_spec;
   // storage textures: the id of the bool spec constant 64 + metal (BGRA bytes bound as RGBA), 0 none

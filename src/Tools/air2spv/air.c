@@ -274,6 +274,15 @@ static LLVMTypeRef texel_type(struct call *c) {
   return LLVMGetTypeKind(c->rt) == LLVMStructTypeKind ? LLVMStructGetTypeAtIndex(c->rt, 0) : c->rt;
 }
 
+// a texture or sampler handle's value, NonUniform for an array element picked per thread
+static uint32_t load_h(struct a2s *a, struct handle h, uint32_t ptr) {
+  uint32_t v = a2s_op1(a, SpvOpLoad, h.type, ptr);
+
+  if (h.nonuniform)
+    spv_deco(&a->s, v, SpvDecorationNonUniform, 0);
+  return v;
+}
+
 static uint32_t elem_type(struct a2s *a, struct handle h) {
   char e = h.res >= 0 ? a->r->res[h.res].elem : 'f';
 
@@ -315,9 +324,11 @@ static int air_sample(struct a2s *a, struct call *c) {
     uint32_t q = spv_c_f32(&a->s, 0);
 
     if (a->stage == A2S_FRAGMENT) {
-      img = a2s_op1(a, SpvOpLoad, tex.type, tex.var);
-      sm = a2s_op1(a, SpvOpLoad, smp.type, smp.var);
+      img = load_h(a, tex, tex.var);
+      sm = load_h(a, smp, smp.var);
       si = a2s_op2(a, SpvOpSampledImage, spv_t_sampled(&a->s, tex.type), img, sm);
+      if (tex.nonuniform || smp.nonuniform)
+        spv_deco(&a->s, si, SpvDecorationNonUniform, 0);
       spv_cap(&a->s, SpvCapabilityImageQuery);
       q = a2s_op2(a, SpvOpImageQueryLod, spv_t_vec(&a->s, ft, 2), si, arg(a, c, 2));
       q = a2s_op(a, SpvOpCompositeExtract, ft, (uint32_t[]){ q, c->op[10] == 'c' ? 0 : 1 }, 2);
@@ -385,8 +396,8 @@ static int air_sample(struct a2s *a, struct call *c) {
     off = spv_c_comp(&a->s, it, parts, nl);
   }
 
-  img = a2s_op1(a, SpvOpLoad, tex.type, tex.var);
-  sm = a2s_op1(a, SpvOpLoad, smp.type, smp.var);
+  img = load_h(a, tex, tex.var);
+  sm = load_h(a, smp, smp.var);
 
   w[n++] = 0;
   w[n++] = coord;
@@ -404,6 +415,8 @@ static int air_sample(struct a2s *a, struct call *c) {
   }
 
   si = a2s_op2(a, SpvOpSampledImage, spv_t_sampled(&a->s, tex.type), img, sm);
+  if (tex.nonuniform || smp.nonuniform)
+    spv_deco(&a->s, si, SpvDecorationNonUniform, 0);
   w[0] = si;
   if (gather) {
     w[n++] = compare ? dref : comp ? comp : spv_c_u32(&a->s, 0);
@@ -507,7 +520,7 @@ static uint32_t bgra_swap(struct a2s *a, struct handle h, uint32_t v4, uint32_t 
 static int air_read_tex(struct a2s *a, struct call *c) {
   struct handle tex = a2s_handle(a, arg_v(c, 0));
   int storage = tex.res >= 0 && a->r->res[tex.res].storage;
-  uint32_t img = a2s_op1(a, SpvOpLoad, tex.type, tex.var), w[6], n = 0, v4;
+  uint32_t img = load_h(a, tex, tex.var), w[6], n = 0, v4;
   uint32_t vt = spv_t_vec(&a->s, elem_type(a, tex), 4);
   unsigned next;
 
@@ -557,7 +570,7 @@ static void image_store(struct a2s *a, struct handle h, uint32_t lod, uint32_t c
     texel = bgra_swap(a, h, texel, spv_t_vec(&a->s, spv_t_float(&a->s), 4));
 
   if (!h.levels) {
-    img = a2s_op1(a, SpvOpLoad, h.type, h.var);
+    img = load_h(a, h, h.var);
     a2s_stmt(a, SpvOpImageWrite, (uint32_t[]){ img, coord, texel }, 3);
     return;
   }
@@ -625,7 +638,7 @@ static int air_tex_size(struct a2s *a, struct call *c) {
   unsigned comps = 2 + (tex.arrayed || tex.three ? 1 : 0), pick;
 
   // a texture written at several levels is an array of level views: level 0's view has the full size
-  img = a2s_op1(a, SpvOpLoad, tex.type,
+  img = load_h(a, tex,
                 tex.levels ? a2s_op2(a, SpvOpAccessChain, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, tex.type), tex.var,
                                      spv_c_u32(&a->s, 0))
                            : tex.var);
@@ -849,6 +862,8 @@ static int air_image_atomic(struct a2s *a, struct call *c, const char *q) {
     var = a2s_op2(a, SpvOpAccessChain, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, tex.type), var, spv_c_u32(&a->s, 0));
   wp = a2s_op(a, SpvOpImageTexelPointer, spv_t_ptr(&a->s, SpvStorageClassImage, et),
               (uint32_t[]){ var, coord, spv_c_u32(&a->s, 0) }, 3);
+  if (tex.nonuniform)
+    spv_deco(&a->s, wp, SpvDecorationNonUniform, 0);
 
   if (!strncmp(opn, "load", 4)) {
     r = a2s_op(a, SpvOpAtomicLoad, et, (uint32_t[]){ wp, scope, sem }, 3);

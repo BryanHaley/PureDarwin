@@ -282,6 +282,13 @@ static MDNode *output_md(LLVMContext &c, const std::string &stage, const std::ve
   return md.get();
 }
 
+// how many textures or samplers a parameter holds: more than 1 for an array<texture2d<float>, n>
+static unsigned handle_count(const Line &p) {
+  size_t at = p.f[2] == "texture" ? 7 : 5;
+  int n = p.f.size() > at ? atoi(p.f[at].c_str()) : 1;
+  return n > 1 ? (unsigned)n : 1;
+}
+
 // a builtin value's AIR kind: the attribute name with air. in front, fragment positions interpolated
 static void builtin_md(Md &md, const std::string &stage, const std::vector<std::string> &a) {
   std::string n = a.empty() ? "?" : attr_name(a[0]);
@@ -351,10 +358,11 @@ static Function *build_entry(Module &m, Entry &e) {
     first.push_back((unsigned)pts.size());
     if (k == "buffer")
       pts.push_back(PointerType::get(c, (unsigned)atoi(p.f[4].c_str())));
-    else if (k == "texture")
-      pts.push_back(PointerType::get(c, AS_DEVICE));
-    else if (k == "sampler")
-      pts.push_back(PointerType::get(c, AS_CONSTANT));
+    else if (k == "texture" || k == "sampler") {
+      Type *h = PointerType::get(c, k == "texture" ? AS_DEVICE : AS_CONSTANT);
+      unsigned n = handle_count(p);
+      pts.push_back(n > 1 ? ArrayType::get(h, n) : h);
+    }
     else if (k == "builtin")
       pts.push_back(lty(c, p.f[4]));
     else if (k == "stage_in") {
@@ -458,11 +466,11 @@ static Function *build_entry(Module &m, Entry &e) {
       b.CreateStore(v, slot);
       v = slot;
       if (k == "texture")
-        md.s("air.texture").s("air.location_index").i((unsigned)atoi(p.f[3].c_str())).i(1).s("air." + p.f[5]).s(
-            "air.arg_type_name").s(p.f[4]).s("air.arg_name").s(p.f[6]);
+        md.s("air.texture").s("air.location_index").i((unsigned)atoi(p.f[3].c_str())).i(handle_count(p)).s(
+            "air." + p.f[5]).s("air.arg_type_name").s(p.f[4]).s("air.arg_name").s(p.f[6]);
       else
-        md.s("air.sampler").s("air.location_index").i((unsigned)atoi(p.f[3].c_str())).i(1).s("air.arg_type_name").s(
-            "sampler").s("air.arg_name").s(p.f[4]);
+        md.s("air.sampler").s("air.location_index").i((unsigned)atoi(p.f[3].c_str())).i(handle_count(p)).s(
+            "air.arg_type_name").s("sampler").s("air.arg_name").s(p.f[4]);
     } else {
       builtin_md(md, e.stage, split(p.f[3], ','));
       md.s("air.arg_type_name").s(p.f[5]).s("air.arg_name").s(p.f[6]);

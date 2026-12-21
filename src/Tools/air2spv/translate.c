@@ -1319,6 +1319,60 @@ static void extract_ptr_agg(struct a2s *a, LLVMValueRef in) {
   }
 }
 
+// element k (a constant id, or with dyn a value) of an array of textures or samplers
+static struct handle handle_elem(struct a2s *a, struct handle h, uint32_t k, int dyn) {
+  struct handle e = h;
+
+  e.var = a2s_op2(a, SpvOpAccessChain, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, h.type), h.arr ? h.arr : h.var,
+                  k);
+  e.count = 0;
+  if (dyn) {
+    int storage = h.res >= 0 && a->r->res[h.res].kind == A2S_RES_TEXTURE && a->r->res[h.res].storage;
+
+    e.nonuniform = 1;
+    spv_cap(&a->s, SpvCapabilityShaderNonUniform);
+    spv_cap(&a->s, storage ? SpvCapabilityStorageImageArrayNonUniformIndexing
+                           : SpvCapabilitySampledImageArrayNonUniformIndexing);
+    spv_deco(&a->s, e.var, SpvDecorationNonUniform, 0);
+  }
+  return e;
+}
+
+// handles kept in function memory (an array<texture2d<float>, n> parameter's copy): 8 bytes each
+static void store_handle(struct a2s *a, struct handle h, struct aptr p) {
+  if (p.dyn || a->nhmem == A2S_ARRAY_LEN(a->hmem))
+    a2s_fail(a, "texture or sampler stored at a computed address");
+  a->hmem[a->nhmem].p = p, a->hmem[a->nhmem++].h = h;
+}
+
+static int load_handle(struct a2s *a, LLVMValueRef in, struct aptr p) {
+  struct vslot *d;
+
+  for (int i = a->nhmem - 1; i >= 0; i--) {
+    struct handle h = a->hmem[i].h;
+    uint32_t first = a->hmem[i].p.cst - 8 * h.k, ut = spv_t_uint(&a->s), ix;
+
+    if (a->hmem[i].p.root != p.root)
+      continue;
+    if (!p.dyn && p.cst == a->hmem[i].p.cst && !h.count) {
+      d = a2s_slot(a, in, 1);
+      d->kind = VK_HANDLE, d->u.h = h;
+      return 1;
+    }
+    if (!h.count && !h.arr)
+      continue;
+    if (p.cst < first || (p.cst - first) % 8)
+      a2s_fail(a, "texture or sampler read between array elements");
+    ix = spv_c_u32(&a->s, (p.cst - first) / 8);
+    if (p.dyn)
+      ix = a2s_op2(a, SpvOpIAdd, ut, ix, a2s_op2(a, SpvOpUDiv, ut, p.dyn, spv_c_u32(&a->s, 8)));
+    d = a2s_slot(a, in, 1);
+    d->kind = VK_HANDLE, d->u.h = handle_elem(a, h, ix, p.dyn != 0);
+    return 1;
+  }
+  return 0;
+}
+
 static int is_handle_ptr(struct a2s *a, LLVMValueRef v) {
   struct vslot *s = a2s_slot(a, v, 0);
 
@@ -1436,6 +1490,19 @@ void a2s_inst(struct a2s *a, LLVMValueRef in) {
     r = shuffle(a, in);
     break;
   case LLVMExtractValue:
+    if (is_handle_ptr(a, LLVMGetOperand(in, 0))) {
+      struct handle h = a2s_slot(a, LLVMGetOperand(in, 0), 0)->u.h;
+      struct vslot *d;
+      unsigned k = LLVMGetIndices(in)[0];
+
+      if (!h.count || LLVMGetNumIndices(in) != 1 || k >= h.count)
+        a2s_fail(a, "extract from a texture or sampler handle");
+      h = handle_elem(a, h, spv_c_u32(&a->s, k), 0);
+      h.arr = a2s_slot(a, LLVMGetOperand(in, 0), 0)->u.h.var, h.k = k;
+      d = a2s_slot(a, in, 1);
+      d->kind = VK_HANDLE, d->u.h = h;
+      return;
+    }
     if (has_ptr(LLVMTypeOf(LLVMGetOperand(in, 0)))) {
       extract_ptr_agg(a, in);
       return;
@@ -1470,11 +1537,18 @@ void a2s_inst(struct a2s *a, LLVMValueRef in) {
 
     if (is_handle_ptr(a, pv))
       a2s_fail(a, "load through a texture or sampler handle");
+    if (LLVMGetTypeKind(t) == LLVMPointerTypeKind && a->nhmem && load_handle(a, in, a2s_ptr(a, pv)))
+      return;
     r = a2s_load_mem(a, t, a2s_ptr(a, pv), LLVMGetAlignment(in));
     break;
   }
   case LLVMStore: {
     LLVMValueRef v = LLVMGetOperand(in, 0);
+
+    if (is_handle_ptr(a, v)) {
+      store_handle(a, a2s_slot(a, v, 0)->u.h, a2s_ptr(a, LLVMGetOperand(in, 1)));
+      return;
+    }
     a2s_store_mem(a, LLVMTypeOf(v), a2s_value(a, v), a2s_ptr(a, LLVMGetOperand(in, 1)), LLVMGetAlignment(in));
     return;
   }

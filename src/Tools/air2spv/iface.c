@@ -193,7 +193,8 @@ static int used_by(LLVMValueRef p, const char *prefix) {
   return 0;
 }
 
-static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const char *tname, unsigned access) {
+static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const char *tname, unsigned access,
+                          unsigned count) {
   struct a2s_resource *r = add_res(a, A2S_RES_TEXTURE, loc, BIND_TEXTURE + loc);
   const char *lt = strchr(tname, '<');
   uint32_t st, it, var;
@@ -231,9 +232,12 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
                            : r->elem == 's'                   ? SpvImageFormatR32i
                                                               : SpvImageFormatR32ui);
   r->levels = r->storage && !texel && writes_levels(p) ? A2S_LEVELS : 0;
+  r->count = count > 1 ? count : 0;
   var = spv_var(&a->s,
                 spv_t_ptr(&a->s, SpvStorageClassUniformConstant,
-                          r->levels ? spv_t_array(&a->s, it, spv_c_u32(&a->s, r->levels)) : it),
+                          r->levels  ? spv_t_array(&a->s, it, spv_c_u32(&a->s, r->levels))
+                          : r->count ? spv_t_array(&a->s, it, spv_c_u32(&a->s, r->count))
+                                     : it),
                 SpvStorageClassUniformConstant);
   bind(a, var, r->binding);
   if (r->storage && !(access & A2S_READ))
@@ -247,6 +251,7 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
   a2s_slot(a, p, 0)->u.h.levels = r->levels;
   a2s_slot(a, p, 0)->u.h.arrayed = r->arrayed, a2s_slot(a, p, 0)->u.h.cube = cube ? (arrayed ? 3 : 2) : 0;
   a2s_slot(a, p, 0)->u.h.three = dim == SpvDim3D, a2s_slot(a, p, 0)->u.h.cube_as_array = as_array;
+  a2s_slot(a, p, 0)->u.h.count = r->count;
 }
 
 // a stage_in attribute: a 4 lane input at its attribute index, missing lanes 0, 0, 0, 1 as in Metal. Integer
@@ -280,15 +285,20 @@ static void vertex_input(struct a2s *a, LLVMValueRef p, unsigned loc) {
 }
 
 static void sampler_var(struct a2s *a, LLVMValueRef p, enum a2s_res_kind kind, unsigned metal, unsigned binding,
-                        uint64_t state) {
+                        uint64_t state, unsigned count) {
   struct a2s_resource *r = add_res(a, kind, metal, binding);
   uint32_t st = spv_t_sampler(&a->s), var;
 
   r->state = state;
-  var = spv_var(&a->s, spv_t_ptr(&a->s, SpvStorageClassUniformConstant, st), SpvStorageClassUniformConstant);
+  r->count = count > 1 ? count : 0;
+  var = spv_var(&a->s,
+                spv_t_ptr(&a->s, SpvStorageClassUniformConstant,
+                          r->count ? spv_t_array(&a->s, st, spv_c_u32(&a->s, r->count)) : st),
+                SpvStorageClassUniformConstant);
   bind(a, var, binding);
   a->iface[a->niface++] = var;
   set_handle(a, p, var, st, (int)a->r->nres - 1);
+  a2s_slot(a, p, 0)->u.h.count = r->count;
 
   // vulkan's unnormalized samplers forbid implicit lod: texel coordinates are divided by the size here
   if (kind == A2S_RES_CONST_SAMPLER) {
@@ -324,7 +334,7 @@ static void const_samplers(struct a2s *a) {
     if (l < 19 || strncmp(n, "__air_sampler_state", 19))
       continue;
 
-    sampler_var(a, g, A2S_RES_CONST_SAMPLER, k, BIND_CONST_SAMPLER + k, a2s_const_sampler_state(init));
+    sampler_var(a, g, A2S_RES_CONST_SAMPLER, k, BIND_CONST_SAMPLER + k, a2s_const_sampler_state(init), 1);
     k++;
   }
 }
@@ -617,7 +627,7 @@ static void workgroup_size(struct a2s *a) {
 static void arg(struct a2s *a, LLVMValueRef desc, int list) {
   LLVMValueRef f[64];
   int nf = md_ops(desc, f, 64), j, centroid = 0, sample = 0;
-  unsigned pi, loc = 0, access = 0, as = 1, interp = 0;
+  unsigned pi, loc = 0, access = 0, as = 1, interp = 0, count = 1;
   char kind[64] = "", s[128], tname[96] = "", vname[96] = "";
   LLVMValueRef p;
 
@@ -633,8 +643,11 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
     if (!md_str(f[j], s, sizeof(s)))
       continue;
 
-    if (!strcmp(s, "air.location_index") && j + 1 < nf && md_int(f[j + 1], &v))
+    if (!strcmp(s, "air.location_index") && j + 1 < nf && md_int(f[j + 1], &v)) {
       loc = v;
+      if (j + 2 < nf && md_int(f[j + 2], &v))
+        count = v;
+    }
     else if (!strcmp(s, "air.read"))
       access |= A2S_READ;
     else if (!strcmp(s, "air.write"))
@@ -672,10 +685,10 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
       buffer_param(a, p, loc, access, as);
   } else if (!strcmp(kind, "air.texture")) {
     if (LLVMGetFirstUse(p))
-      texture_param(a, p, loc, tname, access);
+      texture_param(a, p, loc, tname, access, count);
   } else if (!strcmp(kind, "air.sampler")) {
     if (LLVMGetFirstUse(p))
-      sampler_var(a, p, A2S_RES_SAMPLER, loc, BIND_SAMPLER + loc, 0);
+      sampler_var(a, p, A2S_RES_SAMPLER, loc, BIND_SAMPLER + loc, 0, count);
   } else if (!strcmp(kind, "air.vertex_input")) {
     if (LLVMGetFirstUse(p))
       vertex_input(a, p, loc);
