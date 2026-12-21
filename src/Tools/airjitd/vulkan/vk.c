@@ -3698,6 +3698,19 @@ static void res_written(struct resident *r) {
 // what res_slot did this second, reported with the transfer line
 static struct { uint64_t hits, stale_hits, misses, walked, syncs, sync_bytes, sync_us, inside; } slot_stats;
 
+// the least recently used entry that can go: the bridge has its bytes and the current job has not bound it
+static struct resident *res_oldest(void) {
+  struct resident *lru = 0;
+
+  for (unsigned i = 0; i < res_cap; i++) {
+    struct resident *r = &residents[i];
+
+    if (r->live && !r->gpu_newer && (!in_job || r->used <= job_use_mark) && (!lru || r->used < lru->used))
+      lru = r;
+  }
+  return lru;
+}
+
 static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int kind, int *fresh) {
   struct resident *r = 0, *lru = 0;
   unsigned i;
@@ -3754,24 +3767,25 @@ static struct resident *res_slot(uint32_t off, uint32_t size, uint64_t key, int 
     res_cap = e && atoi(e) > 1 && atoi(e) < MAX_RESIDENT ? (unsigned)atoi(e) : MAX_RESIDENT;
   }
   overlap_ts = now_us();
-  for (i = 0; i < res_cap; i++) {
-    if (!residents[i].live) {
+  for (i = 0; i < res_cap && !r; i++) {
+    if (!residents[i].live)
       r = &residents[i];
-      break;
-    }
-    if (!residents[i].gpu_newer && (!in_job || residents[i].used <= job_use_mark) &&
-        (!lru || residents[i].used < lru->used))
-      lru = &residents[i];
   }
+  if (!r)
+    lru = res_oldest();
   pd_vk_last.res_lru_us += now_us() - overlap_ts;
-  // full: the least recently used goes, once nothing in flight uses it
+  // full: the least recently used go, once nothing in flight uses them. Several at a time, as each flush
+  // restarts the job and a job gets few restarts
   if (!r) {
     if (!lru)
       decline("resident table full");
     pd_vk_flush(1);
-    res_destroy(lru);
-    restart_point();
     r = lru;
+    for (i = 0; lru && i < (res_cap < 256 ? res_cap / 4 + 1 : 64); i++) {
+      res_destroy(lru);
+      lru = res_oldest();
+    }
+    restart_point();
   }
   r->off = off, r->size = size, r->key = key, r->kind = kind, r->live = 1, r->used = ++use_clock;
   res_index_add(r);
