@@ -760,32 +760,34 @@ void pd_write_tex(const struct PDTex *t, uint32_t x, uint32_t y, const float *in
 }
 
 // an integer format's lanes and bytes per lane, 0 for the others
-static unsigned int_lanes(unsigned fmt, unsigned *bytes) {
+static unsigned int_lanes(unsigned fmt, unsigned *bytes, int *sign) {
   static const struct {
     unsigned fmt, lanes, bytes;
+    int sign;
   } f[] = { { PD_FMT_RG16UI, 2, 2 }, { PD_FMT_R32UI, 1, 4 }, { PD_FMT_RG32UI, 2, 4 },
-            { PD_FMT_RGBA16UI, 4, 2 }, { PD_FMT_R16UI, 1, 2 }, { PD_FMT_RGBA8UI, 4, 1 } };
+            { PD_FMT_RGBA16UI, 4, 2 }, { PD_FMT_R16UI, 1, 2 }, { PD_FMT_RGBA8UI, 4, 1 },
+            { PD_FMT_R8UI, 1, 1 }, { PD_FMT_RG8UI, 2, 1 }, { PD_FMT_RGBA32UI, 4, 4 },
+            { PD_FMT_R8I, 1, 1, 1 }, { PD_FMT_RG8I, 2, 1, 1 }, { PD_FMT_RGBA8I, 4, 1, 1 },
+            { PD_FMT_R16I, 1, 2, 1 }, { PD_FMT_RG16I, 2, 2, 1 }, { PD_FMT_RGBA16I, 4, 2, 1 },
+            { PD_FMT_R32I, 1, 4, 1 }, { PD_FMT_RG32I, 2, 4, 1 }, { PD_FMT_RGBA32I, 4, 4, 1 } };
 
   for (unsigned i = 0; i < sizeof(f) / sizeof(f[0]); i++) {
     if (f[i].fmt == fmt) {
-      *bytes = f[i].bytes;
+      *bytes = f[i].bytes, *sign = f[i].sign;
       return f[i].lanes;
     }
   }
   return 0;
 }
 
-void pd_read_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t *out) {
+static void texel_bits(unsigned fmt, const uint8_t *p, uint32_t *out) {
   unsigned bytes, n, c;
-  const uint8_t *p;
+  int sign;
   float f[4];
 
   out[0] = out[1] = out[2] = 0, out[3] = 1;
-  if (!t || !t->data || x >= t->w || y >= t->h)
-    return;
-  p = pd_texel_addr(t->data, t->bpr, t->fmt, x, y);
-  if (!(n = int_lanes(t->fmt, &bytes))) {
-    pd_texel_load(t->fmt, p, f);
+  if (!(n = int_lanes(fmt, &bytes, &sign))) {
+    pd_texel_load(fmt, p, f);
     for (c = 0; c < 4; c++) {
       out[c] = (uint32_t)f[c];
     }
@@ -794,19 +796,29 @@ void pd_read_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t *out)
   for (c = 0; c < n; c++) {
     uint32_t v = 0;
     memcpy(&v, p + c * bytes, bytes);
+    if (sign)
+      v = (uint32_t)((int32_t)(v << (32 - 8 * bytes)) >> (32 - 8 * bytes));
     out[c] = v;
   }
 }
 
+void pd_read_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t *out) {
+  out[0] = out[1] = out[2] = 0, out[3] = 1;
+  if (!t || !t->data || x >= t->w || y >= t->h)
+    return;
+  texel_bits(t->fmt, pd_texel_addr(t->data, t->bpr, t->fmt, x, y), out);
+}
+
 void pd_write_tex_u(const struct PDTex *t, uint32_t x, uint32_t y, const uint32_t *in) {
   unsigned bytes, n, c;
+  int sign;
   uint8_t *p;
   float f[4];
 
   if (!t || !t->data || x >= t->w || y >= t->h || pd_is_dry())
     return;
   p = pd_texel_addr(t->data, t->bpr, t->fmt, x, y);
-  if (!(n = int_lanes(t->fmt, &bytes))) {
+  if (!(n = int_lanes(t->fmt, &bytes, &sign))) {
     for (c = 0; c < 4; c++) {
       f[c] = (float)in[c];
     }
@@ -877,9 +889,34 @@ static void cube_wrap(const struct PDTex *t, unsigned k, int *x, int *y, unsigne
   *x = (int)floorf(u * (float)n), *y = (int)floorf(v * (float)n);
 }
 
+// what a sample does with each texel: compare is a MTLCompareFunction + 1, 0 for none
+struct texel_op {
+  unsigned compare, bits;
+  float ref;
+};
+
+static int compare_depth(unsigned func, float ref, float d) {
+  switch (func) {
+  case 0: return 0;
+  case 1: return ref < d;
+  case 2: return ref == d;
+  case 3: return ref <= d;
+  case 4: return ref > d;
+  case 5: return ref != d;
+  case 6: return ref >= d;
+  default: return 1;
+  }
+}
+
+static void apply_op(const struct texel_op *op, float *out) {
+  if (op->compare)
+    out[0] = out[1] = out[2] = out[3] = compare_depth(op->compare - 1, op->ref, out[0]) ? 1 : 0;
+}
+
 // one texel of level k through the address modes m (s, t, r), zeros outside a clamp-to-zero edge
-static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, unsigned slice, const unsigned *m, float *out) {
-  uint32_t w, h, bpr;
+static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, unsigned slice, const unsigned *m,
+                     const struct texel_op *op, float *out) {
+  uint32_t w, h, bpr, u[4];
   const uint8_t *p;
 
   if (t->type == PD_TEXTYPE_CUBE || t->type == PD_TEXTYPE_CUBE_ARRAY)
@@ -894,9 +931,17 @@ static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, uns
   y = p ? addr_texel(y, (int)h, m[1]) : -1;
   if (x < 0 || y < 0) {
     out[0] = out[1] = out[2] = out[3] = 0;
+    apply_op(op, out);
     return;
   }
-  pd_texel_load(t->fmt, p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt), out);
+  p += (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt);
+  if (op->bits) {
+    texel_bits(t->fmt, p, u);
+    memcpy(out, u, sizeof(u));
+    return;
+  }
+  pd_texel_load(t->fmt, p, out);
+  apply_op(op, out);
 }
 
 static int ifloor(float f) {
@@ -910,7 +955,7 @@ static float weight8(float f) {
 
 // level k sampled at normalized c (u, v and a 3D texture's w), nearest or linear
 static void sample_level(const struct PDTex *t, unsigned k, unsigned slice, const float *c, int linear, const unsigned *m,
-                         const int32_t *o, float *out) {
+                         const int32_t *o, const struct texel_op *op, float *out) {
   int three = t->type == PD_TEXTYPE_3D;
   float fx = c[0] * lvl_dim(t->w, k) + o[0], fy = c[1] * lvl_dim(t->h, k) + o[1];
   float fz = three ? c[2] * lvl_dim(t->depth, k) + o[2] : 0, p[8][4], wx, wy, wz;
@@ -918,7 +963,7 @@ static void sample_level(const struct PDTex *t, unsigned k, unsigned slice, cons
   unsigned i, ch;
 
   if (!linear) {
-    texel_at(t, k, ifloor(fx), ifloor(fy), ifloor(fz), slice, m, out);
+    texel_at(t, k, ifloor(fx), ifloor(fy), ifloor(fz), slice, m, op, out);
     return;
   }
 
@@ -926,7 +971,7 @@ static void sample_level(const struct PDTex *t, unsigned k, unsigned slice, cons
   x0 = ifloor(fx), y0 = ifloor(fy), z0 = ifloor(fz);
   wx = weight8(fx - x0), wy = weight8(fy - y0), wz = three ? weight8(fz - z0) : 0;
   for (i = 0; i < (three ? 8u : 4u); i++) {
-    texel_at(t, k, x0 + (int)(i & 1), y0 + (int)(i >> 1 & 1), z0 + (int)(i >> 2), slice, m, p[i]);
+    texel_at(t, k, x0 + (int)(i & 1), y0 + (int)(i >> 1 & 1), z0 + (int)(i >> 2), slice, m, op, p[i]);
   }
   for (ch = 0; ch < 4; ch++) {
     float a = (p[0][ch] * (1 - wx) + p[1][ch] * wx) * (1 - wy) + (p[2][ch] * (1 - wx) + p[3][ch] * wx) * wy;
@@ -934,6 +979,20 @@ static void sample_level(const struct PDTex *t, unsigned k, unsigned slice, cons
     if (three)
       a = a * (1 - wz) + ((p[4][ch] * (1 - wx) + p[5][ch] * wx) * (1 - wy) + (p[6][ch] * (1 - wx) + p[7][ch] * wx) * wy) * wz;
     out[ch] = a;
+  }
+}
+
+// Metal's gather order: (0, 1), (1, 1), (1, 0), (0, 0)
+static void gather_texels(const struct PDTex *t, unsigned slice, const float *c, const unsigned *m, const int32_t *o,
+                          const struct texel_op *op, unsigned comp, float *out) {
+  static const int at[4][2] = { { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 } };
+  int x0 = ifloor(c[0] * t->w + o[0] - 0.5f), y0 = ifloor(c[1] * t->h + o[1] - 0.5f);
+  unsigned i;
+  float p[4];
+
+  for (i = 0; i < 4; i++) {
+    texel_at(t, 0, x0 + at[i][0], y0 + at[i][1], 0, slice, m, op, p);
+    out[i] = p[comp];
   }
 }
 
@@ -979,22 +1038,38 @@ static float footprint_lod(const struct PDTex *t, const float *dx, const float *
 }
 
 void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
-                    uint32_t mode, float lod, const float *g, float *out) {
+                    uint32_t mode, float lod, const float *g, float ref, float *out) {
   static const int32_t zo[3];
   uint32_t fl = smp && smp->magic == PD_SAMPLER_MAGIC ? smp->flags : 0;
   unsigned m[3], nl, n = 2, k, ch, mip;
   float uvw[3] = { c[0], c[1], 0 }, dx[3] = { 0 }, dy[3] = { 0 }, l = 0, a[4], b[4];
   int cube, face = 0, linear;
+  unsigned comp = (mode >> PD_LOD_COMP_SHIFT) & 3, gather = mode & PD_LOD_GATHER;
+  struct texel_op op = { 0, mode & PD_LOD_INT, ref };
+  struct PDTex flat;
 
   if (!o)
     o = zo;
+  if (mode & PD_LOD_COMPARE)
+    op.compare = fl && PD_SAMP_COMPARE(fl) ? PD_SAMP_COMPARE(fl) : 4;
   if (mode & PD_LOD_3D_COMPAT) {
-    mode &= 0xff;
     if (!t || t->type != PD_TEXTYPE_3D) {
       out[0] = c[0], out[1] = c[1], out[2] = c[2], out[3] = 1;
       return;
     }
   }
+  // pd_sample_ex has neither gathers nor compares: give it level 0 and normalized coordinates instead
+  if ((op.compare || op.bits || gather) && t && t->data && (!t->type || (fl && !(fl & PD_SAMP_NORMALIZED)))) {
+    flat = *t;
+    if (!t->type)
+      flat.type = PD_TEXTYPE_2D, flat.levels = flat.slices = flat.depth = 1;
+    if (fl && !(fl & PD_SAMP_NORMALIZED)) {
+      uvw[0] /= t->w, uvw[1] /= t->h;
+      c = uvw, fl |= PD_SAMP_NORMALIZED;
+    }
+    t = &flat;
+  }
+  mode &= 0xff;
   // the 2D path textures without a layout always took
   if (!t || !t->type || (fl && !(fl & PD_SAMP_NORMALIZED))) {
     pd_sample_ex(t, smp, c[0], c[1], o[0], o[1], mode == PD_LOD_LEVEL, mode == PD_LOD_LEVEL || mode == PD_LOD_BIAS ? lod : 0, out);
@@ -1042,7 +1117,7 @@ void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const fl
   }
 
   // magnifying takes the mag filter, minifying the min filter, unknown samplers are linear
-  linear = !fl || (l > 0 ? (fl & 1) : (fl & 4));
+  linear = !op.bits && (!fl || (l > 0 ? (fl & 1) : (fl & 4)));
   if (t->type == PD_TEXTYPE_2D_ARRAY || t->type == PD_TEXTYPE_CUBE_ARRAY) {
     uint32_t layers = t->slices / (cube ? 6 : 1);
     slice = layers ? (slice < layers ? slice : layers - 1) : 0;
@@ -1051,6 +1126,10 @@ void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const fl
   }
   if (cube)
     slice = slice * 6 + (unsigned)face;
+  if (gather) {
+    gather_texels(t, slice, uvw, m, o, &op, comp, out);
+    return;
+  }
 
   nl = tex_nlevels(t);
   mip = fl ? PD_SAMP_MIP(fl) : 0;
@@ -1059,20 +1138,20 @@ void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const fl
   if (l > nl - 1)
     l = (float)(nl - 1);
   if (nl < 2 || mip == 0) {
-    sample_level(t, 0, slice, uvw, linear, m, o, out);
+    sample_level(t, 0, slice, uvw, linear, m, o, &op, out);
     return;
   }
   if (mip == 1) {
-    sample_level(t, (unsigned)floorf(l + 0.5f), slice, uvw, linear, m, o, out);
+    sample_level(t, (unsigned)floorf(l + 0.5f), slice, uvw, linear, m, o, &op, out);
     return;
   }
   k = (unsigned)floorf(l);
-  sample_level(t, k, slice, uvw, linear, m, o, a);
+  sample_level(t, k, slice, uvw, linear, m, o, &op, a);
   if (k + 1 >= nl || l == (float)k) {
     memcpy(out, a, sizeof(a));
     return;
   }
-  sample_level(t, k + 1, slice, uvw, linear, m, o, b);
+  sample_level(t, k + 1, slice, uvw, linear, m, o, &op, b);
   l = weight8(l - (float)k);
   for (ch = 0; ch < 4; ch++) {
     out[ch] = a[ch] * (1 - l) + b[ch] * l;

@@ -205,9 +205,16 @@ enum {
   PD_LOD_GRAD = 3,
   // or'ed in by 3D samples: without a layout the texture is a lookup table that answers the coordinate
   PD_LOD_3D_COMPAT = 0x100,
+  // compare each texel with ref through the sampler's function, before filtering
+  PD_LOD_COMPARE = 0x200,
+  // the four texels a linear sample of level 0 takes, one component of each
+  PD_LOD_GATHER = 0x400,
+  // integer texels: out holds their bits
+  PD_LOD_INT = 0x800,
+  PD_LOD_COMP_SHIFT = 12,
 };
 void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
-                    uint32_t mode, float lod, const float *g, float *out);
+                    uint32_t mode, float lod, const float *g, float ref, float *out);
 // fragments with mipmapped textures run the derivative passes: implicit lods take them then
 void pd_lod_active(int on);
 // texel access at a level and slice (a 3D texture's z), and sizes at a level

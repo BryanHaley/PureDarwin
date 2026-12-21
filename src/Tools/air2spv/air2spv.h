@@ -194,11 +194,14 @@ static inline void a2s_sampler_state(uint64_t s, struct a2s_sampler_desc *d) {
 // constexpr sampler's word from reading as 0, unknown
 static inline uint32_t a2s_sampler_flags(uint64_t s) {
   static const uint8_t mode[8] = { 4, 0, 2, 3, 5, 0, 0, 0 };
+  // MSL's compare_func as MTLCompareFunction + 1
+  static const uint8_t cmp[16] = { 0, 2, 4, 5, 7, 3, 6, 8, 1 };
   struct a2s_sampler_desc d;
 
   a2s_sampler_state(s, &d);
   return (d.min ? 1u : 0) | (d.mag ? 4u : 0) | (uint32_t)mode[d.addr[0]] << 8 | (uint32_t)mode[d.addr[1]] << 12 |
-         (uint32_t)mode[d.addr[2]] << 16 | (uint32_t)d.mip << 4 | (d.pixel ? 0 : 0x80000000u) | 0x40000000u;
+         (uint32_t)mode[d.addr[2]] << 16 | (uint32_t)d.mip << 4 | (d.pixel ? 0 : 0x80000000u) | 0x40000000u |
+         (uint32_t)cmp[d.compare] << 20;
 }
 
 // spec constant ids: 0-2 the threadgroup size, 8-10 the workgroup size, 3-4 a tile function's tile size, 16 + i bound sampler i

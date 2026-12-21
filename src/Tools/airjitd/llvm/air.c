@@ -314,14 +314,6 @@ static int air_return_texel(struct air_fn *a, LLVMValueRef vec) {
   return air_return(a, agg);
 }
 
-// the half4 variants: the same float4, narrowed to what the shader expects
-static LLVMValueRef air_narrow_half4(struct air_fn *a, LLVMValueRef vec) {
-  if (!strstr(a->name, "v4f16"))
-    return vec;
-
-  return LLVMBuildFPTrunc(a->b, vec, LLVMVectorType(LLVMHalfTypeInContext(a->ctx), 4), "");
-}
-
 // widens an integer or vector-of-i16 argument to the i32 a helper takes
 static LLVMValueRef air_as_i32(struct air_fn *a, LLVMValueRef v) {
   LLVMTypeRef t = LLVMTypeOf(v);
@@ -650,15 +642,37 @@ static LLVMValueRef air_lanes_to_mem(struct air_fn *a, LLVMValueRef v, LLVMTypeR
   return mem;
 }
 
+// the float4 pd_read_tex filled, as the vector the declaration returns
+static LLVMValueRef air_texel_out(struct air_fn *a, LLVMValueRef vec) {
+  LLVMTypeRef vt = is_struct(a->retty) ? LLVMStructGetTypeAtIndex(a->retty, 0) : a->retty, et = elem_type(vt);
+  unsigned n = lane_count(vt), k;
+  LLVMValueRef r = n > 1 ? LLVMGetUndef(vt) : NULL;
+
+  for (k = 0; k < n; k++) {
+    LLVMValueRef e = LLVMBuildExtractElement(a->b, vec, air_int(a, k < 4 ? k : 3), "");
+    if (LLVMGetTypeKind(et) == LLVMIntegerTypeKind)
+      e = LLVMBuildFPToUI(a->b, e, et, "");
+    else if (et != air_f32(a))
+      e = LLVMBuildFPTrunc(a->b, e, et, "");
+
+    r = air_set_lane(a, r, e, k);
+  }
+
+  return r;
+}
+
 // air.sample_texture_<type>[_grad].<ty>(tex, sampler, coord[, slice], [gradients,] i1, offset, i1, lod, min lod,
-// i32): a float right after an i1 is the lod (or bias), any other the min lod
+// i32): a float right after an i1 is the lod (or bias), any other the min lod. air2spv's air_sample lists the
+// depth, compare and gather variants
 static int air_sample(struct air_fn *a) {
-  const char *ty = a->op + 15;
+  const char *ty = strstr(a->op, "texture_") ? strstr(a->op, "texture_") + 8 : strstr(a->op, "depth_") + 6;
+  int gather = !strncmp(a->op, "gather", 6), compare = strstr(a->op, "_compare_") != 0;
   int array = strstr(ty, "_array") != 0, three = !strncmp(ty, "3d", 2), grad = strstr(ty, "_grad") != 0;
   LLVMTypeRef f32 = air_f32(a), ptr = air_ptr(a), i32 = air_i32(a), v4f = LLVMVectorType(f32, 4);
-  LLVMTypeRef pts[9] = { ptr, ptr, ptr, i32, ptr, i32, f32, ptr, ptr };
-  LLVMValueRef args[9], out, off = 0, gx = 0, gy = 0, given = 0, lod = 0, mode;
-  unsigned k = 3, prev_i1 = 0;
+  LLVMTypeRef vt = is_struct(a->retty) ? LLVMStructGetTypeAtIndex(a->retty, 0) : a->retty;
+  LLVMTypeRef pts[10] = { ptr, ptr, ptr, i32, ptr, i32, f32, ptr, f32, ptr };
+  LLVMValueRef args[10], out, off = 0, gx = 0, gy = 0, given = 0, lod = 0, comp = 0, mode;
+  unsigned k = 2, prev_i1 = 0, bits = is_int_type(vt), c;
 
   if (a->np < 3)
     return AIR_SKIP;
@@ -667,8 +681,11 @@ static int air_sample(struct air_fn *a) {
   out = LLVMBuildAlloca(a->b, v4f, "out");
   args[0] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 0), ptr, "");
   args[1] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 1), ptr, "");
-  args[2] = air_lanes_to_mem(a, air_param(a, 2), f32, 3);
+  if (compare && is_int_type(LLVMTypeOf(air_param(a, k))))
+    k++;
+  args[2] = air_lanes_to_mem(a, air_param(a, k++), f32, 3);
   args[3] = array && k < a->np ? air_as_i32(a, air_param(a, k++)) : air_int(a, 0);
+  args[8] = compare && k < a->np ? air_to_f32(a, air_param(a, k++)) : const_fp(f32, 0.0);
 
   for (; k < a->np; k++) {
     LLVMValueRef p = air_param(a, k);
@@ -684,6 +701,8 @@ static int air_sample(struct air_fn *a) {
         gy = p;
     } else if (!is_int_type(t) && prev_i1 && !lod) {
       lod = p, given = air_param(a, k - 1);
+    } else if (gather && is_int_type(t) && !i1) {
+      comp = p;
     }
     prev_i1 = i1;
   }
@@ -705,6 +724,8 @@ static int air_sample(struct air_fn *a) {
     mode = air_int(a, PD_LOD_GRAD);
   } else {
     args[7] = LLVMConstNull(ptr);
+    if (gather)
+      given = LLVMConstInt(LLVMInt1TypeInContext(a->ctx), 1, 0);
     // no lod given: the implicit lod plus the value as a bias
     mode = given ? LLVMBuildSelect(a->b, given, air_int(a, PD_LOD_LEVEL), air_int(a, PD_LOD_BIAS), "") : air_int(a, PD_LOD_BIAS);
     if (!given || !LLVMIsAConstantInt(given) || !LLVMConstIntGetZExtValue(given))
@@ -713,11 +734,22 @@ static int air_sample(struct air_fn *a) {
   // a 3D texture the request gave no layout answers its coordinate, the lookup tables it holds
   if (three)
     mode = LLVMBuildOr(a->b, mode, air_int(a, PD_LOD_3D_COMPAT), "");
+  mode = LLVMBuildOr(a->b, mode, air_int(a, (compare ? PD_LOD_COMPARE : 0) | (gather ? PD_LOD_GATHER : 0) | (bits ? PD_LOD_INT : 0)), "");
+  if (comp)
+    mode = LLVMBuildOr(a->b, mode, LLVMBuildShl(a->b, air_as_i32(a, comp), air_int(a, PD_LOD_COMP_SHIFT), ""), "");
   args[5] = mode;
   args[6] = lod ? air_to_f32(a, lod) : const_fp(f32, 0.0);
-  args[8] = out;
-  air_call(a, (void *)&pd_sample_full, air_void(a), pts, args, 9);
-  return air_return_texel(a, air_narrow_half4(a, LLVMBuildLoad2(a->b, v4f, out, "")));
+  args[9] = out;
+  air_call(a, (void *)&pd_sample_full, air_void(a), pts, args, 10);
+  if (bits) {
+    LLVMValueRef v = LLVMBuildLoad2(a->b, LLVMVectorType(i32, 4), out, ""), r = lane_count(vt) > 1 ? LLVMGetUndef(vt) : NULL;
+
+    for (c = 0; c < lane_count(vt); c++) {
+      r = air_set_lane(a, r, LLVMBuildTruncOrBitCast(a->b, air_lane(a, v, c), elem_type(vt), ""), c);
+    }
+    return air_return_texel(a, r);
+  }
+  return air_return_texel(a, air_texel_out(a, LLVMBuildLoad2(a->b, v4f, out, "")));
 }
 
 // a memory barrier has nothing to order here, a threadgroup barrier hands the thread back to the group's
@@ -813,30 +845,11 @@ static LLVMValueRef air_texel_in(struct air_fn *a, LLVMValueRef c) {
   return vec;
 }
 
-// the float4 pd_read_tex filled, as the vector the declaration returns
-static LLVMValueRef air_texel_out(struct air_fn *a, LLVMValueRef vec) {
-  LLVMTypeRef vt = is_struct(a->retty) ? LLVMStructGetTypeAtIndex(a->retty, 0) : a->retty, et = elem_type(vt);
-  unsigned n = lane_count(vt), k;
-  LLVMValueRef r = n > 1 ? LLVMGetUndef(vt) : NULL;
-
-  for (k = 0; k < n; k++) {
-    LLVMValueRef e = LLVMBuildExtractElement(a->b, vec, air_int(a, k < 4 ? k : 3), "");
-    if (LLVMGetTypeKind(et) == LLVMIntegerTypeKind)
-      e = LLVMBuildFPToUI(a->b, e, et, "");
-    else if (et != air_f32(a))
-      e = LLVMBuildFPTrunc(a->b, e, et, "");
-
-    r = air_set_lane(a, r, e, k);
-  }
-
-  return r;
-}
-
 // air.read_texture_<type>.*(tex, coord[, slice or face], lod, ...) and air.write_texture_<type>.*(tex, coord[,
 // slice or face], colour, lod, ...): a cube array takes the face, then the slice
 static int air_texture_rw(struct air_fn *a) {
   int write = a->op[0] == 'w';
-  const char *ty = a->op + (write ? 14 : 13);
+  const char *ty = a->op + (write ? 14 : a->op[5] == 'd' ? 11 : 13);
   int cube = !strncmp(ty, "cube", 4), array = strstr(ty, "_array") != 0, three = !strncmp(ty, "3d", 2);
   LLVMTypeRef i32 = air_i32(a), ptr = air_ptr(a), v4f = LLVMVectorType(air_f32(a), 4), v4i = LLVMVectorType(i32, 4);
   LLVMTypeRef pts[6] = { ptr, i32, i32, i32, i32, ptr }, vt;
@@ -1302,9 +1315,8 @@ int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *fl
     return -2;
   a.op = a.call.name;
 
-  // depth textures and gathers have no CPU runtime
-  if (strstr(a.op, "depth_2d") || strstr(a.op, "depth_cube") || !strncmp(a.op, "gather", 6) ||
-      !strncmp(a.op, "calculate_", 10))
+  // lod queries and multisampled depth reads have no CPU runtime
+  if (strstr(a.op, "depth_2d_ms") || !strncmp(a.op, "calculate_", 10))
     return -2;
   lower = ir_is_math(a.call.op) ? air_math : lowerings[a.call.op];
   // the caller logs the name as having no runtime
