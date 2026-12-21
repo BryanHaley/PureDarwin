@@ -39,9 +39,13 @@ struct pdmtl_constant {
   uint8_t bytes[64];
 };
 
-// a copy of fn with its function constants set (absent ones undefined) and static initialisers folded,
-// or fn itself when it has neither
+// a copy of fn with its function constants set (absent ones undefined) and static initialisers folded, to free
+// with pdmtl_fn_free; 0 when it cannot run (no arena space or stage id left)
 struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_constant *c, unsigned nc);
+void pdmtl_fn_free(struct pdmtl_fn *fn);
+void pdmtl_lib_free(struct pdmtl_lib *lib);
+// where functions' arena blobs come from once a host manages the arena (indium-pd's heap)
+void pdmtl_set_fn_allocator(uint32_t (*alloc_fn)(size_t), void (*free_fn)(uint32_t));
 
 // the function constants fn declares (!air.function_constants), with their MSL type names
 struct pdmtl_constant_info {

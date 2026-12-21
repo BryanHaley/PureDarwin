@@ -55,6 +55,14 @@ void pd_stage_disable(uint32_t id) {
     disabled[id] = 1;
 }
 
+// the id is free for another function; the old one's compiled code is not freed
+void pd_stage_reset(uint32_t id) {
+  if (id < PD_MAX_STAGES) {
+    memset(&stages[id], 0, sizeof(stages[id]));
+    disabled[id] = 0;
+  }
+}
+
 unsigned pd_param_kind(const char *attr, int stage_kind) {
   unsigned i;
 

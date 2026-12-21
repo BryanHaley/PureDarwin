@@ -87,6 +87,8 @@ void pd_vk_sync(uint32_t off, uint32_t len);
 void pd_vk_sync_all(void);
 // submits the batch (wait: until it ran), finish also brings back buffers the GPU wrote, as apps read those
 void pd_vk_flush(int wait);
+// a function's bytes at p are freed: what was cached by their address goes
+void pd_vk_forget(const uint8_t *p, uint32_t n);
 void pd_vk_finish(void);
 // a resident attachment cleared on the GPU (which: 1 depth or colour, 2 stencil), 0 when not resident
 int pd_vk_clear(const struct PDDrawTex *t, const float *value, uint32_t stencil, int which);

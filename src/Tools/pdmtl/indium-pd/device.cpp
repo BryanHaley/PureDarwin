@@ -67,6 +67,7 @@ namespace Indium {
 			abort();
 		}
 		IndiumPD::heap.init(arenaBytes - ((size_t)64 << 20));
+		pdmtl_set_fn_allocator([](size_t n) { return IndiumPD::heap.alloc(n); }, [](uint32_t off) { IndiumPD::heap.free(off); });
 
 		// a window system's extensions mean presenting, which is always through the executor's Vulkan device
 		if (count) {
@@ -563,6 +564,10 @@ namespace IndiumPD {
 		_name = name;
 	}
 
+	Function::~Function() {
+		pdmtl_fn_free(_fn);
+	}
+
 	std::shared_ptr<Indium::Device> Function::device() {
 		return _device.lock();
 	}
@@ -573,7 +578,10 @@ namespace IndiumPD {
 		if (!fn)
 			return nullptr;
 		// constants not given are undefined, static initialisers get folded either way
-		return std::make_shared<Function>(_device.lock(), pdmtl_fn_specialize(fn, nullptr, 0), name);
+		struct pdmtl_fn *own = pdmtl_fn_specialize(fn, nullptr, 0);
+		if (!own)
+			return nullptr;
+		return std::make_shared<Function>(_device.lock(), own, name);
 	}
 
 	std::vector<FunctionConstant> functionConstants(std::shared_ptr<Indium::Function> function) {
@@ -605,8 +613,10 @@ namespace IndiumPD {
 			snprintf(c[i].name, sizeof(c[i].name), "%s", values[i].name.c_str());
 			memcpy(c[i].bytes, values[i].bytes.data(), std::min(values[i].bytes.size(), sizeof(c[i].bytes)));
 		}
-		return std::make_shared<Function>(std::dynamic_pointer_cast<Device>(l->device()),
-		                                  pdmtl_fn_specialize(fn, c.data(), (unsigned)c.size()), name);
+		struct pdmtl_fn *own = pdmtl_fn_specialize(fn, c.data(), (unsigned)c.size());
+		if (!own)
+			return nullptr;
+		return std::make_shared<Function>(std::dynamic_pointer_cast<Device>(l->device()), own, name);
 	}
 
 	std::vector<std::string> functionNames(std::shared_ptr<Indium::Library> library) {

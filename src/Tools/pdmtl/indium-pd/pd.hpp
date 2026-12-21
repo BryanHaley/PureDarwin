@@ -179,6 +179,7 @@ namespace IndiumPD {
 	class Function: public Indium::Function {
 	public:
 		Function(std::shared_ptr<Device> device, struct pdmtl_fn *fn, const std::string &name);
+		~Function() override;
 		std::shared_ptr<Indium::Device> device() override;
 		struct pdmtl_fn *fn() const { return _fn; }
 
@@ -190,6 +191,7 @@ namespace IndiumPD {
 	class Library: public Indium::Library {
 	public:
 		Library(std::shared_ptr<Device> device, struct pdmtl_lib *lib): _device(device), _lib(lib) {}
+		~Library() override { pdmtl_lib_free(_lib); }
 		std::shared_ptr<Indium::Function> newFunction(const std::string &name) override;
 		std::shared_ptr<Indium::Device> device() override;
 		struct pdmtl_lib *lib() const { return _lib; }

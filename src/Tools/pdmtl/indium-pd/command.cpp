@@ -511,6 +511,8 @@ namespace IndiumPD {
 				return;
 
 			memset(&r, 0, sizeof(r));
+			// the functions' bytes and stage ids stay until the command buffer is done
+			cb->keepResource(_pipeline);
 			pdmtl_fn_ref(vf->fn(), &r.vfn, &r.vmOff, &r.vmSize);
 			pdmtl_fn_ref(ff->fn(), &r.ffn, &r.fmOff, &r.fmSize);
 			r.prim = (uint32_t)type, r.count = (uint32_t)count, r.instances = (uint32_t)instances;
@@ -636,6 +638,7 @@ namespace IndiumPD {
 			if (!_tileFn || !cb)
 				return;
 			memset(&r, 0, sizeof(r));
+			cb->keepResource(_tileFn);
 			pdmtl_fn_ref(_tileFn->fn(), &r.fn, &r.mOff, &r.mSize);
 			r.tpt[0] = (uint32_t)tpt.width, r.tpt[1] = (uint32_t)tpt.height, r.tpt[2] = (uint32_t)(tpt.depth ? tpt.depth : 1);
 			memcpy(r.tgmem, _ttgmem, sizeof(r.tgmem));
@@ -768,6 +771,7 @@ namespace IndiumPD {
 			if (!_pipeline || !cb)
 				return;
 			memset(&r, 0, sizeof(r));
+			cb->keepResource(_pipeline);
 			pdmtl_fn_ref(_pipeline->function()->fn(), &r.fn, &r.mOff, &r.mSize);
 			r.threads = threads;
 			r.grid[0] = grid.width, r.grid[1] = grid.height, r.grid[2] = grid.depth;

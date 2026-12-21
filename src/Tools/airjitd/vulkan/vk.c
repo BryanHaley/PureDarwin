@@ -4687,10 +4687,19 @@ static uint64_t pin_key(const struct pin_plan *p, const struct a2s_pin *pins, un
   return h;
 }
 
-// a function's bytes, hashed once: the arena hands out library bytes from a bump allocator that never frees, so
-// a pointer into it holds the same function for good. Anything else is hashed every time
+// a function's bytes in the arena, hashed once: pd_vk_forget drops a function's entry when its bytes are freed.
+// Anything else is hashed every time
+static struct { const uint8_t *p; uint32_t n; uint64_t h; } memo[4096];
+
+void pd_vk_forget(const uint8_t *p, uint32_t n) {
+  pd_vk_lock();
+  for (unsigned k = 0; k < 4096; k++)
+    if (memo[k].p >= p && memo[k].p < p + n)
+      memo[k].p = 0;
+  pd_vk_unlock();
+}
+
 static uint64_t function_hash(const uint8_t *mtl, uint32_t size) {
-  static struct { const uint8_t *p; uint32_t n; uint64_t h; } memo[4096];
   unsigned k;
 
   if ((bisect() & 32) || !res_base || mtl < res_base || mtl + size > res_base + res_bsize)

@@ -98,6 +98,7 @@ struct StageInfo {
 };
 
 struct StageInfo *pd_stage(uint32_t id);
+void pd_stage_reset(uint32_t id);
 int pd_stage_disabled(uint32_t id);
 void pd_stage_disable(uint32_t id);
 

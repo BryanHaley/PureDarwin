@@ -31,9 +31,12 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
+// a function's NAME tag then its bitcode: in the arena at off once it can run (id set), and for a library's own
+// functions also in bytes, outside the arena
 struct pdmtl_fn {
   char name[96];
   uint32_t id, off, size;
+  uint8_t *bytes;
 };
 
 struct pdmtl_lib {
@@ -45,6 +48,11 @@ static uint8_t *arena;
 static size_t arena_size, arena_top;
 static pthread_mutex_t arena_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t next_id = 1;
+// stage ids of freed functions, for the next ones: the executor has PD_MAX_STAGES of them
+static uint32_t free_ids[PD_MAX_STAGES];
+static unsigned nfree_ids;
+static uint32_t (*fn_alloc)(size_t);
+static void (*fn_free)(uint32_t);
 
 // the daemon's fault guard, minus the bridge reporting
 struct guard {
@@ -379,20 +387,87 @@ struct pdmtl_lib *pdmtl_lib_load_data(const void *data, size_t size) {
     if (!name[0] || !bclen || bcsec + bcoff + bclen > (uint64_t)len)
       continue;
 
-    // a single-function blob in the arena, shaped the way pd_metallib_open reads the driver's
-    struct pdmtl_fn *fn = &lib->fn[lib->n++];
+    // a single-function blob, shaped the way pd_metallib_open reads the driver's
+    struct pdmtl_fn *fn = &lib->fn[lib->n];
     size_t nl = strlen(name) + 1;
 
     snprintf(fn->name, sizeof(fn->name), "%s", name);
-    fn->id = next_id++;
     fn->size = (uint32_t)(6 + nl + bclen);
-    fn->off = alloc(fn->size, "library load");
-    memcpy(arena + fn->off, "NAME", 4);
-    arena[fn->off + 4] = (uint8_t)nl, arena[fn->off + 5] = (uint8_t)(nl >> 8);
-    memcpy(arena + fn->off + 6, name, nl);
-    memcpy(arena + fn->off + 6 + nl, m + bcsec + bcoff, bclen);
+    if (!(fn->bytes = malloc(fn->size)))
+      continue;
+    memcpy(fn->bytes, "NAME", 4);
+    fn->bytes[4] = (uint8_t)nl, fn->bytes[5] = (uint8_t)(nl >> 8);
+    memcpy(fn->bytes + 6, name, nl);
+    memcpy(fn->bytes + 6 + nl, m + bcsec + bcoff, bclen);
+    lib->n++;
   }
   return lib;
+}
+
+// fn's blob in the arena with a stage id, so the executor can run it. 0, or -1 with a message when the arena or the
+// ids are used up
+static int runnable(struct pdmtl_fn *fn) {
+  if (fn->id)
+    return 0;
+  uint32_t off = fn_alloc ? fn_alloc(fn->size) : pdmtl_try_alloc(fn->size);
+  if (!off) {
+    fprintf(stderr, "pdmtl: no arena space for function %s (%u bytes)\n", fn->name, fn->size);
+    return -1;
+  }
+  pthread_mutex_lock(&arena_lock);
+  uint32_t id = nfree_ids ? free_ids[--nfree_ids] : next_id < PD_MAX_STAGES ? next_id++ : 0;
+  pthread_mutex_unlock(&arena_lock);
+  if (!id) {
+    fprintf(stderr, "pdmtl: more than %d functions alive, %s cannot run\n", PD_MAX_STAGES - 1, fn->name);
+    if (fn_free)
+      fn_free(off);
+    else
+      pdmtl_release(off, fn->size);
+    return -1;
+  }
+  memcpy(arena + off, fn->bytes, fn->size);
+  fn->off = off, fn->id = id;
+  return 0;
+}
+
+// gives back fn's arena blob and stage id
+static void unrun(struct pdmtl_fn *fn) {
+  if (!fn->id)
+    return;
+  pd_stage_reset(fn->id);
+#ifdef AIRJITD_VULKAN
+  pd_vk_forget(arena + fn->off, fn->size);
+#endif
+  if (fn_free)
+    fn_free(fn->off);
+  else
+    pdmtl_release(fn->off, fn->size);
+  pthread_mutex_lock(&arena_lock);
+  free_ids[nfree_ids++] = fn->id;
+  pthread_mutex_unlock(&arena_lock);
+  fn->id = 0, fn->off = 0;
+}
+
+void pdmtl_set_fn_allocator(uint32_t (*alloc_fn)(size_t), void (*free_fn)(uint32_t)) {
+  fn_alloc = alloc_fn, fn_free = free_fn;
+}
+
+void pdmtl_fn_free(struct pdmtl_fn *fn) {
+  if (!fn)
+    return;
+  unrun(fn);
+  free(fn->bytes);
+  free(fn);
+}
+
+void pdmtl_lib_free(struct pdmtl_lib *lib) {
+  if (!lib)
+    return;
+  for (unsigned i = 0; i < lib->n; i++) {
+    unrun(&lib->fn[i]);
+    free(lib->fn[i].bytes);
+  }
+  free(lib);
 }
 
 unsigned pdmtl_lib_count(const struct pdmtl_lib *lib) {
@@ -541,9 +616,29 @@ static void uncast_init_stores(LLVMModuleRef mod) {
   }
 }
 
+// a function of its own for an MTLFunction: fn's name with bitcode bc, ready to run, 0 if it cannot be
+static struct pdmtl_fn *copy_fn(const struct pdmtl_fn *fn, const uint8_t *bc, size_t bclen) {
+  size_t nl = strlen(fn->name) + 1;
+  struct pdmtl_fn *out = calloc(1, sizeof(*out));
+
+  if (!out || !(out->bytes = malloc(6 + nl + bclen))) {
+    free(out);
+    return 0;
+  }
+  snprintf(out->name, sizeof(out->name), "%s", fn->name);
+  out->size = (uint32_t)(6 + nl + bclen);
+  memcpy(out->bytes, fn->bytes, 6 + nl);
+  memcpy(out->bytes + 6 + nl, bc, bclen);
+  if (runnable(out)) {
+    pdmtl_fn_free(out);
+    return 0;
+  }
+  return out;
+}
+
 struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_constant *c, unsigned nc) {
   size_t nl = strlen(fn->name) + 1;
-  const uint8_t *bc = arena + fn->off + 6 + nl;
+  const uint8_t *bc = fn->bytes + 6 + nl;
   size_t bclen = fn->size - 6 - nl;
   LLVMContextRef ctx = LLVMContextCreate();
   LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)bc, bclen, fn->name);
@@ -620,27 +715,23 @@ struct pdmtl_fn *pdmtl_fn_specialize(struct pdmtl_fn *fn, const struct pdmtl_con
     fprintf(stderr, "pdmtl: %s keeps static initialisers the executor does not run\n", fn->name);
 
   LLVMMemoryBufferRef w = LLVMWriteBitcodeToMemoryBuffer(mod);
-  size_t wl = LLVMGetBufferSize(w);
 
-  out = calloc(1, sizeof(*out));
-  snprintf(out->name, sizeof(out->name), "%s", fn->name);
-  out->id = next_id++;
-  out->size = (uint32_t)(6 + nl + wl);
-  out->off = alloc(out->size, "function specialization");
-  memcpy(arena + out->off, arena + fn->off, 6 + nl);
-  memcpy(arena + out->off + 6 + nl, LLVMGetBufferStart(w), wl);
+  out = copy_fn(fn, (const uint8_t *)LLVMGetBufferStart(w), LLVMGetBufferSize(w));
   LLVMDisposeMemoryBuffer(w);
-done:
   LLVMDisposeModule(mod);
   LLVMContextDispose(ctx);
   return out;
+done:
+  LLVMDisposeModule(mod);
+  LLVMContextDispose(ctx);
+  return copy_fn(fn, bc, bclen);
 }
 
 unsigned pdmtl_fn_constants(const struct pdmtl_fn *fn, struct pdmtl_constant_info *out, unsigned max) {
   size_t nl = strlen(fn->name) + 1;
   LLVMContextRef ctx = LLVMContextCreate();
   LLVMMemoryBufferRef buf =
-      LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)arena + fn->off + 6 + nl, fn->size - 6 - nl, fn->name);
+      LLVMCreateMemoryBufferWithMemoryRangeCopy((const char *)fn->bytes + 6 + nl, fn->size - 6 - nl, fn->name);
   LLVMModuleRef mod = 0;
   unsigned n = 0;
 
@@ -677,6 +768,8 @@ static int ready(uint32_t id, const uint8_t *mtl, uint32_t size, const char *wha
   struct pd_metallib ml;
   int rc;
 
+  if (!pd_stage(id))
+    return PD_ERR_BAD_STAGE;
   if (pd_stage(id)->entry)
     return 0;
   if ((rc = pd_metallib_open(mtl, size, &ml)))
@@ -690,6 +783,8 @@ int pdmtl_dispatch_threads(struct pdmtl_fn *fn, const struct pdmtl_buf *bufs, un
                            const uint64_t tpg[3]) {
   struct PDComputeRequest *r = (struct PDComputeRequest *)(arena + PD_BRIDGE_REQ);
 
+  if (runnable(fn))
+    return PD_ERR_BAD_STAGE;
   memset(r, 0, sizeof(*r));
   r->fn = fn->id, r->mOff = fn->off, r->mSize = fn->size, r->threads = 1;
   for (unsigned k = 0; k < 3; k++) {
@@ -708,6 +803,8 @@ int pdmtl_draw(struct pdmtl_fn *vfn, struct pdmtl_fn *ffn, uint32_t prim, uint32
                unsigned nvbufs, struct pdmtl_tex *t) {
   struct PDDrawRequest *r = (struct PDDrawRequest *)(arena + PD_BRIDGE_REQ);
 
+  if (runnable(vfn) || runnable(ffn))
+    return PD_ERR_BAD_STAGE;
   memset(r, 0, sizeof(*r));
   r->vfn = vfn->id, r->vmOff = vfn->off, r->vmSize = vfn->size;
   r->ffn = ffn->id, r->fmOff = ffn->off, r->fmSize = ffn->size;
@@ -738,6 +835,8 @@ int pdmtl_last_on_vulkan(void) {
 }
 
 int pdmtl_fn_compile(struct pdmtl_fn *fn) {
+  if (runnable(fn))
+    return PD_ERR_BAD_STAGE;
   GUARDED_JOB(ready(fn->id, arena + fn->off, fn->size, fn->name));
 }
 
