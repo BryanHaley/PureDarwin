@@ -796,8 +796,9 @@ PD_ATOMIC_LS("local", __local, l, int, s, 1)
 
 // textures and samplers: opaque handles in device (textures) and constant (samplers) memory
 enum class access { sample, read, write, read_write };
-// coherent(device) and memory_coherence_device: memory here is coherent across the device already
-#define coherent(x)
+// coherent(device) and memory_coherence_device: memory here is coherent across the device already. volatile keeps
+// overloads that differ only by coherent apart
+#define coherent(x) volatile
 enum memory_coherence { memory_coherence_threadgroup, memory_coherence_device };
 struct _texture_2d_t;
 struct _sampler_t;
