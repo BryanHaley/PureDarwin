@@ -43,17 +43,31 @@ struct pd_draw {
   uint8_t *zs;
   uint32_t zbpr, zfmt, zw, zh;
   int ztest, stest;
+  // the stencil's texture when it is not the depth's
+  uint8_t *ss;
+  uint32_t sbpr;
   // culling: 1 front, 2 back, counter-clockwise front faces, set while triangles of a triangle primitive
   // are set up
   unsigned cull;
   int ccw, culling;
-  // pixels outside the scissor rectangle are left alone
-  int sx0, sy0, sx1, sy1;
+  // for each viewport: its six numbers, and the pixels its primitives may touch
+  double viewport[PD_DRAW_VIEWPORTS][6];
+  struct { int x0, y0, x1, y1; } bounds[PD_DRAW_VIEWPORTS];
+  // the primitive being set up: its viewport and layer
+  unsigned vp, layer, nviewports, nlayers;
+  // samples per pixel, and how many passed the tests
+  unsigned samples;
+  uint64_t visible;
   // the fragment's derivative passes also serve implicit levels of detail
   int lod;
   uint8_t args[PD_ARG_BYTES] __attribute__((aligned(16))), out[PD_OUT_BYTES] __attribute__((aligned(16)));
   float vpos[3][4], vvar[3][PD_MAX_VARYINGS];
-  unsigned nvar;
+  // a vertex's clip distances, point size, layer and viewport
+  float vclip[3][PD_MAX_CLIPS], vsize[3];
+  unsigned vlayer[3], vvp[3], nclip;
+  unsigned nvar, prim;
+  // the point being set up, 0 for other primitives
+  float psize;
   struct pd_fin fin[PD_MAX_PARAMS];
   // fragment arguments every pixel shares (buffers, textures, samplers), and the slots set per pixel
   uint8_t ftmpl[PD_ARG_BYTES];
@@ -89,6 +103,9 @@ struct pd_tri {
   int64_t fx[3], fy[3], farea;
   // which edges own the pixels exactly on them, and the vertices' varyings
   int own[3];
+  unsigned vp, layer, prim;
+  // a point's top left corner and size
+  float px, py, psize;
   const float (*vvar)[PD_MAX_VARYINGS];
 };
 
@@ -352,8 +369,9 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
   pd_stage_run(vs, d->args, d->out);
   n = unpack_result(vs, d->out, vals);
 
+  // no position: the draw is for what its vertices write
   if (n < 4)
-    return PD_ERR_SHORT_VERTEX;
+    memset(vals, 0, sizeof(vals)), n = 4;
 
   // AIRJITD_DUMP_VS=1 logs what the first vertices come out as
   {
@@ -371,6 +389,28 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
     }
   }
 
+  {
+    unsigned at = 0, k;
+    float v[16];
+
+    d->vsize[t] = 1, d->vlayer[t] = d->vvp[t] = d->nclip = 0;
+    for (i = 0; i < vs->nelems; at += vs->elemBytes[i], i++) {
+      if (vs->elemSkip[i] < PD_SKIP_POINT_SIZE)
+        continue;
+      pd_unpack_elem(vs, i, d->out + at, v);
+      if (vs->elemSkip[i] == PD_SKIP_POINT_SIZE)
+        d->vsize[t] = v[0];
+      else if (vs->elemSkip[i] == PD_SKIP_LAYER)
+        d->vlayer[t] = (unsigned)v[0];
+      else if (vs->elemSkip[i] == PD_SKIP_VIEWPORT)
+        d->vvp[t] = (unsigned)v[0];
+      else
+        for (k = 0; k < vs->elemCount[i] && d->nclip < PD_MAX_CLIPS; k++) {
+          d->vclip[t][d->nclip++] = v[k];
+        }
+    }
+  }
+
   memcpy(d->vpos[t], vals, 16);
   d->nvar = n - 4 > PD_MAX_VARYINGS ? PD_MAX_VARYINGS : n - 4;
   memcpy(d->vvar[t], vals + 4, d->nvar * 4);
@@ -379,7 +419,7 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
 
 // clip space to the viewport, Metal's y points down
 static void project(struct pd_draw *d, struct pd_tri *tri) {
-  const double *vp = d->r->viewport;
+  const double *vp = d->viewport[d->vp];
   unsigned t;
 
   for (t = 0; t < 3; t++) {
@@ -390,8 +430,12 @@ static void project(struct pd_draw *d, struct pd_tri *tri) {
     tri->sw[t] = 1 / w;
   }
 
+  // both of a point's triangles have its top right and bottom left corners
+  if (d->psize > 0)
+    tri->px = min3(tri->sx), tri->py = min3(tri->sy);
   tri->persp = tri->sw[0] != tri->sw[1] || tri->sw[1] != tri->sw[2];
   tri->front = 1, tri->bias = 0;
+  tri->vp = d->vp, tri->layer = d->layer, tri->prim = d->prim, tri->psize = d->psize;
 
   tri->area = (tri->sx[1] - tri->sx[0]) * (tri->sy[2] - tri->sy[0]) -
               (tri->sx[2] - tri->sx[0]) * (tri->sy[1] - tri->sy[0]);
@@ -404,11 +448,15 @@ static void project(struct pd_draw *d, struct pd_tri *tri) {
                (tri->fx[2] - tri->fx[0]) * (tri->fy[1] - tri->fy[0]);
 }
 
-static void barycentric(const struct pd_tri *t, float px, float py, float u[3]) {
-  u[0] = ((t->sx[1] - px) * (t->sy[2] - py) - (t->sx[2] - px) * (t->sy[1] - py)) / t->area;
-  u[1] = ((t->sx[2] - px) * (t->sy[0] - py) - (t->sx[0] - px) * (t->sy[2] - py)) / t->area;
-  // its own edge function, so a pixel exactly on edge 2 gets an exact 0 for the fill rule
-  u[2] = ((t->sx[0] - px) * (t->sy[1] - py) - (t->sx[1] - px) * (t->sy[0] - py)) / t->area;
+// in doubles, so the two triangles of a quad agree on the pixels they share
+static void barycentric(const struct pd_tri *t, float px, float py, double u[3]) {
+  double x0 = (double)t->sx[0] - px, x1 = (double)t->sx[1] - px, x2 = (double)t->sx[2] - px;
+  double y0 = (double)t->sy[0] - py, y1 = (double)t->sy[1] - py, y2 = (double)t->sy[2] - py, sum;
+
+  // each its own edge function, so a pixel exactly on an edge gets an exact 0 for the fill rule
+  u[0] = x1 * y2 - x2 * y1, u[1] = x2 * y0 - x0 * y2, u[2] = x0 * y1 - x1 * y0;
+  sum = u[0] + u[1] + u[2];
+  u[0] /= sum, u[1] /= sum, u[2] /= sum;
 }
 
 // fill rule: a pixel exactly on a shared edge goes to the triangle Metal picks (checked against M1). Edge i
@@ -428,15 +476,15 @@ static void edge_owners(const struct pd_tri *t, int own[3]) {
 }
 
 // in: position x, y, depth, 1/w, then each varying
-static void interpolate(struct pd_draw *d, const struct pd_tri *t, const float u[3], float qx, float qy, float *in) {
+static void interpolate(struct pd_draw *d, const struct pd_tri *t, const double u[3], float qx, float qy, float *in) {
   unsigned i;
 
   in[0] = qx, in[1] = qy;
-  in[2] = u[0] * t->sz[0] + u[1] * t->sz[1] + u[2] * t->sz[2];
-  in[3] = u[0] * t->sw[0] + u[1] * t->sw[1] + u[2] * t->sw[2];
+  in[2] = (float)(u[0] * t->sz[0] + u[1] * t->sz[1] + u[2] * t->sz[2]);
+  in[3] = (float)(u[0] * t->sw[0] + u[1] * t->sw[1] + u[2] * t->sw[2]);
 
   for (i = 0; i < d->nvar && i < d->ninterp; i++) {
-    in[4 + i] = u[0] * t->vvar[0][i] + u[1] * t->vvar[1][i] + u[2] * t->vvar[2][i];
+    in[4 + i] = (float)(u[0] * t->vvar[0][i] + u[1] * t->vvar[1][i] + u[2] * t->vvar[2][i]);
   }
 
   // the probe logs four varyings
@@ -446,8 +494,8 @@ static void interpolate(struct pd_draw *d, const struct pd_tri *t, const float u
 }
 
 // one lane of a fragment input: in[] is already the screen-linear value
-static float varying(const struct pd_tri *t, const float u[3], const float *in, unsigned at, unsigned interp) {
-  float w0, w1, w2;
+static float varying(const struct pd_tri *t, const double u[3], const float *in, unsigned at, unsigned interp) {
+  double w0, w1, w2;
 
   if (interp == PD_INTERP_FLAT)
     return t->vvar[0][at];
@@ -456,7 +504,18 @@ static float varying(const struct pd_tri *t, const float u[3], const float *in, 
     return in[4 + at];
 
   w0 = u[0] * t->sw[0], w1 = u[1] * t->sw[1], w2 = u[2] * t->sw[2];
-  return (w0 * t->vvar[0][at] + w1 * t->vvar[1][at] + w2 * t->vvar[2][at]) / (w0 + w1 + w2);
+  return (float)((w0 * t->vvar[0][at] + w1 * t->vvar[1][at] + w2 * t->vvar[2][at]) / (w0 + w1 + w2));
+}
+
+// the lane at another point of the pixel, u its weights
+static float varying_at(const struct pd_tri *t, const double u[3], unsigned at, unsigned interp) {
+  double w[3] = { u[0], u[1], u[2] };
+
+  if (interp == PD_INTERP_FLAT)
+    return t->vvar[0][at];
+  if (interp == PD_INTERP_PERSPECTIVE)
+    w[0] *= t->sw[0], w[1] *= t->sw[1], w[2] *= t->sw[2];
+  return (float)((w[0] * t->vvar[0][at] + w[1] * t->vvar[1][at] + w[2] * t->vvar[2][at]) / (w[0] + w[1] + w[2]));
 }
 
 // pairs each fragment stage-in parameter with the vertex output of the same name, an unnamed
@@ -517,7 +576,22 @@ struct pd_frag {
   struct pd_draw *d;
   uint8_t args[PD_ARG_BYTES] __attribute__((aligned(16))), out[PD_OUT_BYTES] __attribute__((aligned(16)));
   struct pd_probe probe;
+  // the pixel's covered samples, and the one being shaded and stored
+  unsigned cover, sample, layer;
+  uint64_t visible;
 };
+
+// sample positions in sixteenths of a pixel, for 1, 2 and 4 samples
+static const uint8_t sample_pos[3][4][2] = { { { 8, 8 } }, { { 12, 12 }, { 4, 4 } }, { { 6, 2 }, { 14, 6 }, { 2, 10 }, { 10, 14 } } };
+
+static const uint8_t *sample_at(const struct pd_draw *d, unsigned s) {
+  return sample_pos[d->samples > 2 ? 2 : d->samples - 1][s];
+}
+
+// where the current sample of attachment k starts (4: depth), from the attachment's first byte
+static size_t plane(const struct pd_draw *d, unsigned k, unsigned layer, unsigned sample) {
+  return pd_draw_ext_full(d->x) ? (size_t)layer * d->x->layerBytes[k] + (size_t)sample * d->x->sampleBytes[k] : 0;
+}
 
 static const uint8_t unbound_texel[8];
 static const struct PDTex unbound_tex = { unbound_texel, 1, 1, 8, PD_FMT_RGBA16F };
@@ -536,9 +610,9 @@ static void put_dest(struct pd_frag *f, unsigned slot, int x, int y) {
   float dst[4] = { 0 };
 
   if (loc == 0)
-    px = pd_texel_addr(f->d->target, r->tbpr, fmt, x, y);
+    px = pd_texel_addr(f->d->target + plane(f->d, 0, f->layer, f->sample), r->tbpr, fmt, x, y);
   else if (loc < 4 && r->rt[loc].w && (uint32_t)x < r->rt[loc].w && (uint32_t)y < r->rt[loc].h)
-    px = pd_texel_addr(f->d->base + r->rt[loc].off, r->rt[loc].bpr, fmt, x, y);
+    px = pd_texel_addr(f->d->base + r->rt[loc].off + plane(f->d, loc, f->layer, f->sample), r->rt[loc].bpr, fmt, x, y);
 
   memset(frag_slot(f, slot), 0, PD_ARG_SLOT);
   if (px && fs->pint[slot]) {
@@ -580,6 +654,12 @@ static void prepare_fragment(struct pd_draw *d) {
     case PK_POSITION:
     case PK_DEST:
     case PK_FRONT_FACING:
+    case PK_SAMPLE_ID:
+    case PK_SAMPLE_MASK:
+    case PK_LAYER:
+    case PK_VIEWPORT:
+    case PK_POINT_COORD:
+    case PK_PRIMITIVE_ID:
       d->fslots[d->nfslots++] = (uint8_t)slot;
       continue;
     case PK_BUFFER:
@@ -604,7 +684,7 @@ static void prepare_fragment(struct pd_draw *d) {
 }
 
 // the per-pixel slots on top of the template already in f->args
-static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const float u[3], const float *in, int x, int y) {
+static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const double u[3], const float *in, int x, int y) {
   struct pd_draw *d = f->d;
   const struct StageInfo *fs = d->fs;
   unsigned i, c;
@@ -617,12 +697,23 @@ static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const float 
   for (i = 0; i < d->nfslots; i++) {
     unsigned slot = d->fslots[i];
     const struct pd_fin *b = &d->fin[slot];
+    uint32_t word = 0;
 
     switch (fs->pkind[slot]) {
     case PK_POSITION:
       memcpy(frag_slot(f, slot), in, 16);
       break;
     case PK_STAGE_IN:
+      if (d->samples > 1 && fs->pat[slot] != PD_AT_CENTER && (fs->pat[slot] == PD_AT_SAMPLE || f->cover != (1u << d->samples) - 1)) {
+        const uint8_t *at = sample_at(d, fs->pat[slot] == PD_AT_SAMPLE ? f->sample : (unsigned)__builtin_ctz(f->cover));
+        double q[3];
+
+        barycentric(t, in[0] + at[0] / 16.0f - 0.5f, in[1] + at[1] / 16.0f - 0.5f, q);
+        for (c = 0; c < b->count; c++) {
+          put_lane(frag_slot(f, slot), c, fs->pwidth[slot] == 2, varying_at(t, q, b->at + c, b->interp));
+        }
+        break;
+      }
       for (c = 0; c < b->count; c++) {
         put_lane(frag_slot(f, slot), c, fs->pwidth[slot] == 2, varying(t, u, in, b->at + c, b->interp));
       }
@@ -632,6 +723,22 @@ static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const float 
       break;
     case PK_FRONT_FACING:
       *(uint8_t *)frag_slot(f, slot) = (uint8_t)t->front;
+      break;
+    case PK_POINT_COORD:
+      put_lane(frag_slot(f, slot), 0, fs->pwidth[slot] == 2, t->psize > 0 ? (in[0] - t->px) / t->psize : 0);
+      put_lane(frag_slot(f, slot), 1, fs->pwidth[slot] == 2, t->psize > 0 ? (in[1] - t->py) / t->psize : 0);
+      break;
+    case PK_SAMPLE_ID:
+    case PK_SAMPLE_MASK:
+    case PK_LAYER:
+    case PK_VIEWPORT:
+    case PK_PRIMITIVE_ID:
+      word = fs->pkind[slot] == PK_SAMPLE_ID     ? f->sample
+             : fs->pkind[slot] == PK_SAMPLE_MASK ? f->cover
+             : fs->pkind[slot] == PK_LAYER       ? t->layer
+             : fs->pkind[slot] == PK_VIEWPORT    ? t->vp
+                                                 : t->prim;
+      memcpy(frag_slot(f, slot), &word, 4);
       break;
     }
   }
@@ -646,7 +753,8 @@ static int next_pass(int pass) {
 
 // leaves the stage's result in f->out and this pixel's inputs in in
 static int shade_fragment(struct pd_frag *f, const struct pd_tri *t, int x, int y, float *in) {
-  float px = x + 0.5f, py = y + 0.5f, u[3];
+  float px = x + 0.5f, py = y + 0.5f;
+  double u[3];
   int pass, rc;
 
   // with mipmapped textures the neighbours are the pixel's quad partners, as a GPU takes them for the level
@@ -722,6 +830,10 @@ static void store_integer(const struct StageInfo *fs, unsigned i, const uint8_t 
   pd_texel_store_bits(fmt, px, u);
 }
 
+static int alpha_one(const struct pd_draw *d) {
+  return pd_draw_ext_full(d->x) && (d->x->alpha & PD_ALPHA_ONE);
+}
+
 // outputs for attachments 1-3 are stored as they are, no blending
 static void write_attachments(struct pd_frag *f, int x, int y, const float *all) {
   const struct StageInfo *fs = f->d->fs;
@@ -732,7 +844,7 @@ static void write_attachments(struct pd_frag *f, int x, int y, const float *all)
     unsigned rt = fs->elemRT[i], n = fs->elemCount[i] < 4 ? fs->elemCount[i] : 4;
 
     if (rt > 0 && rt < 4 && r->rt[rt].w && (uint32_t)x < r->rt[rt].w && (uint32_t)y < r->rt[rt].h) {
-      uint8_t *px = pd_texel_addr(f->d->base + r->rt[rt].off, r->rt[rt].bpr, r->rt[rt].fmt, x, y);
+      uint8_t *px = pd_texel_addr(f->d->base + r->rt[rt].off + plane(f->d, rt, f->layer, f->sample), r->rt[rt].bpr, r->rt[rt].fmt, x, y);
       float col[4];
 
       if (fs->elemInt[i] && pd_fmt_is_int(r->rt[rt].fmt)) {
@@ -742,6 +854,8 @@ static void write_attachments(struct pd_frag *f, int x, int y, const float *all)
       }
       memcpy(col, all + at, n * sizeof(float));
       pad_output(col, n);
+      if (alpha_one(f->d))
+        col[3] = 1;
 
       // coverage and layers accumulate through their own blend states
       if (r->rtBlend[rt] && !pd_fmt_is_int(r->rt[rt].fmt) && pd_blend_needs_dest(r->rtBlend[rt], col)) {
@@ -761,7 +875,7 @@ static void write_attachments(struct pd_frag *f, int x, int y, const float *all)
 static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
   struct PDDrawRequest *r = f->d->r;
   const struct StageInfo *fs = f->d->fs;
-  uint8_t *dst = pd_texel_addr(f->d->target, r->tbpr, r->tfmt, x, y);
+  uint8_t *dst;
   float all[PD_MAX_FLOATS], col[4];
   unsigned n = unpack_result(fs, f->out, all), i, at = 0, cn = 0, off = 0;
   int has0 = 0;
@@ -770,6 +884,9 @@ static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
     return PD_ERR_SHORT_FRAGMENT;
 
   write_attachments(f, x, y, all);
+  if (f->d->x && (f->d->x->raster & PD_RASTER_SET) && (f->d->x->raster & PD_RASTER_NOCOLOR))
+    return 0;
+  dst = pd_texel_addr(f->d->target + plane(f->d, 0, f->layer, f->sample), r->tbpr, r->tfmt, x, y);
 
   // attachment 0 takes the output marked for it; a stage writing only others leaves it alone
   for (i = 0; i < fs->nelems; off += fs->elemBytes[i], i++) {
@@ -791,6 +908,8 @@ static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
     return 0;
 
   pad_output(col, cn);
+  if (alpha_one(f->d))
+    col[3] = 1;
 
   pd_probe_pixel(&f->probe, x, y, in, col);
 
@@ -849,29 +968,33 @@ static uint8_t stencil_op(unsigned op, uint8_t s, uint8_t ref) {
 
 // the window depth a fragment of t at (px, py) gets: the viewport's range over the clip z, with the bias
 static float frag_depth(const struct pd_draw *d, const struct pd_tri *t, float px, float py) {
-  const double *vp = d->r->viewport;
-  float u[3], z;
+  const double *vp = d->viewport[t->vp];
+  double u[3], z;
 
   barycentric(t, px, py, u);
   z = u[0] * t->sz[0] + u[1] * t->sz[1] + u[2] * t->sz[2];
   return (float)(vp[4] + z * (vp[5] - vp[4])) + t->bias;
 }
 
-// the depth and stencil tests at (x, y) for depth z, with apply the stencil operations and the depth write
-// happen too. Nonzero when the fragment passes
-static int zs_test(struct pd_draw *d, int x, int y, int front, float z, int apply) {
+// the depth and stencil tests at (x, y) for depth z and the stencil value the fragment wrote (or -1), with apply
+// the stencil operations and the depth write happen too. Nonzero when the fragment passes
+static int zs_test(struct pd_draw *d, const struct pd_tri *t, int x, int y, unsigned sample, float z, int wrote, int apply) {
   const struct PDDrawExt *e = d->x;
-  uint8_t *px = d->zs + (uint64_t)y * d->zbpr + (uint64_t)x * tex_bpp(d->zfmt);
-  const double *vp = d->r->viewport;
+  uint8_t *px = d->zs + plane(d, PD_DRAW_RTS, t->layer, sample) + (uint64_t)y * d->zbpr + (uint64_t)x * tex_bpp(d->zfmt);
+  uint8_t *spx = !d->ss ? px : d->ss + (size_t)t->layer * e->stencilLayerBytes + (size_t)sample * e->stencilSampleBytes +
+                                   (uint64_t)y * d->sbpr + (uint64_t)x;
+  unsigned sfmt = d->ss ? PD_FMT_STENCIL8 : d->zfmt;
+  const double *vp = d->viewport[t->vp];
+  int front = t->front;
   float lo = (float)(vp[4] < vp[5] ? vp[4] : vp[5]), hi = (float)(vp[4] < vp[5] ? vp[5] : vp[4]);
   uint32_t st = e->stencil[front ? 0 : 1];
-  uint8_t s = 0, ref = (uint8_t)(e->stencilRef >> (front ? 0 : 8)), rm = (uint8_t)(st >> 12), wm = (uint8_t)(st >> 20);
+  uint8_t s = 0, ref = (uint8_t)(wrote >= 0 ? wrote : e->stencilRef >> (front ? 0 : 8)), rm = (uint8_t)(st >> 12), wm = (uint8_t)(st >> 20);
   int pass = 1;
   unsigned op = 0;
 
   z = z < lo ? lo : z > hi ? hi : z;
   if (d->stest) {
-    s = pd_stencil_load(d->zfmt, px);
+    s = pd_stencil_load(sfmt, spx);
     if (!compare(st, (float)(ref & rm), (float)(s & rm)))
       pass = 0, op = st >> 3;
   }
@@ -890,77 +1013,130 @@ static int zs_test(struct pd_draw *d, int x, int y, int front, float z, int appl
     op = st >> 9;
   if (d->stest && (apply || !pass)) {
     uint8_t n = stencil_op(op, s, ref);
-    pd_stencil_store(d->zfmt, px, (uint8_t)((s & ~wm) | (n & wm)));
+    pd_stencil_store(sfmt, spx, (uint8_t)((s & ~wm) | (n & wm)));
   }
   return pass;
 }
 
-// the depth a fragment function wrote, when it writes one
-static float written_depth(struct pd_frag *f, float z) {
+// where a fragment function wrote its depth or stencil (PD_RT_DEPTH, PD_RT_STENCIL)
+static const uint8_t *written(struct pd_frag *f, unsigned rt) {
   const struct StageInfo *fs = f->d->fs;
-  float all[PD_MAX_FLOATS];
-  unsigned i, at = 0;
+  unsigned i, off = 0;
 
-  unpack_result(fs, f->out, all);
-  for (i = 0; i < fs->nelems; i++) {
-    if (fs->elemRT[i] == PD_RT_DEPTH)
-      return all[at];
-    at += fs->elemCount[i];
+  for (i = 0; i < fs->nelems && fs->elemRT[i] != rt; i++) {
+    off += fs->elemBytes[i];
   }
+  return f->out + off;
+}
+
+static float written_depth(struct pd_frag *f, float z) {
+  if (f->d->fs->writesDepth)
+    memcpy(&z, written(f, PD_RT_DEPTH), 4);
   return z;
+}
+
+// the point (px, py), in subpixels, is inside the triangle or on an edge it owns
+static int inside(const struct pd_tri *t, int64_t px, int64_t py) {
+  int64_t s = t->farea > 0 ? 1 : -1, w[3];
+
+  // edge i runs from vertex i+1 to i+2, w[i] / farea is the barycentric weight of vertex i
+  w[0] = (t->fx[2] - t->fx[1]) * (py - t->fy[1]) - (t->fy[2] - t->fy[1]) * (px - t->fx[1]);
+  w[1] = (t->fx[0] - t->fx[2]) * (py - t->fy[2]) - (t->fy[0] - t->fy[2]) * (px - t->fx[2]);
+  w[2] = (t->fx[1] - t->fx[0]) * (py - t->fy[0]) - (t->fy[1] - t->fy[0]) * (px - t->fx[0]);
+
+  if (w[0] * s < 0 || w[1] * s < 0 || w[2] * s < 0)
+    return 0;
+  return (w[0] != 0 || t->own[0]) && (w[1] != 0 || t->own[1]) && (w[2] != 0 || t->own[2]);
+}
+
+// the samples a shaded pixel leaves on: its sample mask output, then alpha to coverage
+static unsigned output_mask(struct pd_frag *f) {
+  const struct StageInfo *fs = f->d->fs;
+  int coverage = pd_draw_ext_full(f->d->x) && (f->d->x->alpha & PD_ALPHA_COVERAGE);
+  unsigned i, off = 0, mask = ~0u;
+  float v[16];
+
+  for (i = 0; i < fs->nelems && (fs->writesMask || coverage); off += fs->elemBytes[i], i++) {
+    if (fs->elemRT[i] == PD_RT_MASK) {
+      uint32_t m = 0;
+      memcpy(&m, f->out + off, fs->elemBytes[i] < 4 ? fs->elemBytes[i] : 4);
+      mask &= m;
+    } else if (coverage && fs->elemRT[i] == 0 && fs->elemCount[i] == 4 && !fs->elemInt[i]) {
+      pd_unpack_elem(fs, i, f->out + off, v);
+      v[3] = v[3] > 0 ? (v[3] < 1 ? v[3] : 1) : 0;
+      mask &= (1u << (unsigned)(v[3] * (float)f->d->samples + 0.5f)) - 1;
+    }
+  }
+  return mask;
 }
 
 // pixels [x0, x1) x [y0, y1) of the triangle
 static int raster_rows(struct pd_frag *f, const struct pd_tri *t, int x0, int x1, int y0, int y1) {
+  struct pd_draw *d = f->d;
+  const double *vp = d->viewport[t->vp];
+  unsigned n = d->samples, s, all = (1u << n) - 1;
   int x, y, rc;
-  float z = 0;
-  int64_t s = t->farea > 0 ? 1 : -1;
+  float z[4] = { 0 };
 
+  f->layer = t->layer;
   for (y = y0; y < y1; y++) {
-    int64_t py = (int64_t)y * PD_SUBPIXEL + PD_SUBPIXEL / 2;
-
     for (x = x0; x < x1; x++) {
       float in[4 + PD_MAX_VARYINGS];
-      int64_t px = (int64_t)x * PD_SUBPIXEL + PD_SUBPIXEL / 2;
-      int64_t w[3];
+      unsigned live = 0;
 
-      // edge i runs from vertex i+1 to i+2, w[i] / farea is the barycentric weight of vertex i
-      w[0] = (t->fx[2] - t->fx[1]) * (py - t->fy[1]) - (t->fy[2] - t->fy[1]) * (px - t->fx[1]);
-      w[1] = (t->fx[0] - t->fx[2]) * (py - t->fy[2]) - (t->fy[0] - t->fy[2]) * (px - t->fx[2]);
-      w[2] = (t->fx[1] - t->fx[0]) * (py - t->fy[0]) - (t->fy[1] - t->fy[0]) * (px - t->fx[0]);
+      f->cover = 0;
+      for (s = 0; s < n; s++) {
+        const uint8_t *at = sample_at(d, s);
 
-      if (w[0] * s < 0 || w[1] * s < 0 || w[2] * s < 0)
-        continue;
-
-      if ((w[0] == 0 && !t->own[0]) || (w[1] == 0 && !t->own[1]) || (w[2] == 0 && !t->own[2]))
+        // a pixel is in or out of the viewport by its centre, a sample by itself
+        if (n > 1 && (x + at[0] / 16.0 < fmin(vp[0], vp[0] + vp[2]) || x + at[0] / 16.0 >= fmax(vp[0], vp[0] + vp[2]) ||
+                      y + at[1] / 16.0 < fmin(vp[1], vp[1] + vp[3]) || y + at[1] / 16.0 >= fmax(vp[1], vp[1] + vp[3])))
+          continue;
+        if (inside(t, (int64_t)x * PD_SUBPIXEL + at[0] * (PD_SUBPIXEL / 16), (int64_t)y * PD_SUBPIXEL + at[1] * (PD_SUBPIXEL / 16)))
+          f->cover |= 1u << s;
+      }
+      if (!f->cover)
         continue;
 
       // early tests when the fragment function leaves the depth alone, it may still discard, so the
       // writes wait for its result
-      if (f->d->zs) {
-        z = frag_depth(f->d, t, x + 0.5f, y + 0.5f);
-        if (!f->d->fs->writesDepth && !zs_test(f->d, x, y, t->front, z, 0))
+      for (s = 0; s < n; s++) {
+        if (!(f->cover >> s & 1))
           continue;
+        if (d->zs) {
+          const uint8_t *at = sample_at(d, s);
+          z[s] = frag_depth(d, t, x + at[0] / 16.0f, y + at[1] / 16.0f);
+          if (!d->fs->writesDepth && !d->fs->writesStencil && !zs_test(d, t, x, y, s, z[s], -1, 0))
+            continue;
+        }
+        live |= 1u << s;
       }
 
-      if ((rc = shade_fragment(f, t, x, y, in)))
-        return rc;
+      while (live) {
+        // a pixel's samples share one run of the shader, unless it asks for its own per sample
+        unsigned run = d->fs->perSample ? live & -live : live;
 
-      if (f->probe.ab && !pd_discarded())
-        shade_ab(f, x, y);
+        live &= ~run;
+        f->sample = (unsigned)__builtin_ctz(run);
+        if ((rc = shade_fragment(f, t, x, y, in)))
+          return rc;
 
-      if (pd_discarded())
-        continue;
+        if (f->probe.ab && !pd_discarded())
+          shade_ab(f, x, y);
 
-      if (f->d->zs && !zs_test(f->d, x, y, t->front, f->d->fs->writesDepth ? written_depth(f, z) : z, 1))
-        continue;
+        if (pd_discarded())
+          continue;
 
-      // a depth-only pass is done once the depth and stencil are written
-      if (f->d->x && (f->d->x->raster & PD_RASTER_SET) && (f->d->x->raster & PD_RASTER_NOCOLOR))
-        continue;
-
-      if ((rc = write_fragment(f, x, y, in)))
-        return rc;
+        run &= output_mask(f) & all;
+        for (; run; run &= run - 1) {
+          f->sample = s = (unsigned)__builtin_ctz(run);
+          if (d->zs && !zs_test(d, t, x, y, s, written_depth(f, z[s]), d->fs->writesStencil ? *written(f, PD_RT_STENCIL) : -1, 1))
+            continue;
+          f->visible++;
+          if ((rc = write_fragment(f, x, y, in)))
+            return rc;
+        }
+      }
     }
   }
 
@@ -984,6 +1160,7 @@ static void worker_begin(struct pd_worker *w, struct pd_draw *d, int quiet) {
   pd_probe_worker(&w->frag.probe, &d->probe);
   w->frag.probe.quiet |= quiet;
   w->rc = w->sig = 0;
+  w->frag.visible = 0;
 }
 
 // every triangle of a tile in order, so each pixel sees the draw's triangles in order
@@ -1134,6 +1311,7 @@ static int raster_prims(struct pd_draw *d) {
     pd_lod_active(0);
 
     pd_probe_merge(&d->probe, &w->frag.probe);
+    d->visible += w->frag.visible;
     d->nprims = 0;
     return rc;
   }
@@ -1152,6 +1330,7 @@ static int raster_prims(struct pd_draw *d) {
 
   for (i = 0; i < n; i++) {
     pd_probe_merge(&d->probe, &workers[i].frag.probe);
+    d->visible += workers[i].frag.visible;
 
     if (workers[i].sig)
       pd_job_abort(workers[i].sig, "fault on a raster worker");
@@ -1185,7 +1364,7 @@ static int setup_triangle(struct pd_draw *d, uint32_t index) {
   }
 
   if (d->x && d->zs && (d->x->depthBias != 0 || d->x->depthSlope != 0)) {
-    const double *vp = d->r->viewport;
+    const double *vp = d->viewport[d->vp];
     // the depth slope from the plane through the three window depths
     float z[3], ax, ay, b;
     unsigned k;
@@ -1206,17 +1385,17 @@ static int setup_triangle(struct pd_draw *d, uint32_t index) {
   minx = (int)min3(t.sx), maxx = (int)max3(t.sx) + 1;
   miny = (int)min3(t.sy), maxy = (int)max3(t.sy) + 1;
 
-  if (minx < d->sx0)
-    minx = d->sx0;
+  if (minx < d->bounds[d->vp].x0)
+    minx = d->bounds[d->vp].x0;
 
-  if (miny < d->sy0)
-    miny = d->sy0;
+  if (miny < d->bounds[d->vp].y0)
+    miny = d->bounds[d->vp].y0;
 
-  if (maxx > d->sx1)
-    maxx = d->sx1;
+  if (maxx > d->bounds[d->vp].x1)
+    maxx = d->bounds[d->vp].x1;
 
-  if (maxy > d->sy1)
-    maxy = d->sy1;
+  if (maxy > d->bounds[d->vp].y1)
+    maxy = d->bounds[d->vp].y1;
 
   if (maxx <= minx || maxy <= miny)
     return 0;
@@ -1235,13 +1414,13 @@ static int setup_triangle(struct pd_draw *d, uint32_t index) {
 
 // a clip-space vertex with its varyings
 struct pd_cvert {
-  float pos[4], var[PD_MAX_VARYINGS];
+  float pos[4], var[PD_MAX_VARYINGS], clip[PD_MAX_CLIPS];
 };
 
 // metal clips to 0 <= z <= w (unless depth clamps) and w > 0: a triangle partly outside becomes the fan of
-// its clipped polygon, varyings interpolated in clip space
+// its clipped polygon, varyings interpolated in clip space. Then to clip distances of 0 and more
 static int clip_triangle(struct pd_draw *d, uint32_t index) {
-  struct pd_cvert in[9], out[9];
+  struct pd_cvert in[3 + 3 + PD_MAX_CLIPS], out[3 + 3 + PD_MAX_CLIPS];
   unsigned n = 3, i, k, plane, m, nv = d->nvar;
   int clamp = d->x && (d->x->raster & PD_RASTER_CLAMP), all = 1;
 
@@ -1249,6 +1428,9 @@ static int clip_triangle(struct pd_draw *d, uint32_t index) {
     float z = d->vpos[i][2], w = d->vpos[i][3];
     if (!(w > 0 && (clamp || (z >= 0 && z <= w))))
       all = 0;
+    for (k = 0; k < d->nclip; k++) {
+      all &= d->vclip[i][k] >= 0;
+    }
   }
   if (all)
     return setup_triangle(d, index);
@@ -1256,24 +1438,33 @@ static int clip_triangle(struct pd_draw *d, uint32_t index) {
   for (i = 0; i < 3; i++) {
     memcpy(in[i].pos, d->vpos[i], 16);
     memcpy(in[i].var, d->vvar[i], sizeof(in[i].var));
+    memcpy(in[i].clip, d->vclip[i], sizeof(in[i].clip));
   }
-  for (plane = clamp ? 2 : 0; plane < 3 && n; plane++) {
+  for (plane = clamp ? 2 : 0; plane < 3 + d->nclip && n; plane++) {
     m = 0;
     for (i = 0; i < n; i++) {
-      const struct pd_cvert *a = &in[i], *b = &in[(i + 1) % n];
-      // signed distances: near z, far w - z, and w itself kept above zero
-      float da = plane == 0 ? a->pos[2] : plane == 1 ? a->pos[3] - a->pos[2] : a->pos[3] - 1e-6f;
-      float db = plane == 0 ? b->pos[2] : plane == 1 ? b->pos[3] - b->pos[2] : b->pos[3] - 1e-6f;
+      const struct pd_cvert *v[2] = { &in[i], &in[(i + 1) % n] };
+      float dist[2];
 
-      if (da >= 0 && m < 9)
-        out[m++] = *a;
-      if ((da >= 0) != (db >= 0) && m < 9) {
-        float s = da / (da - db);
+      // signed distances: near z, far w - z, and w itself kept above zero
+      for (k = 0; k < 2; k++) {
+        dist[k] = plane == 0   ? v[k]->pos[2]
+                  : plane == 1 ? v[k]->pos[3] - v[k]->pos[2]
+                  : plane == 2 ? v[k]->pos[3] - 1e-6f
+                               : v[k]->clip[plane - 3];
+      }
+      if (dist[0] >= 0 && m < PD_ARRAY_LEN(out))
+        out[m++] = *v[0];
+      if ((dist[0] >= 0) != (dist[1] >= 0) && m < PD_ARRAY_LEN(out)) {
+        float s = dist[0] / (dist[0] - dist[1]);
         for (k = 0; k < 4; k++) {
-          out[m].pos[k] = a->pos[k] + (b->pos[k] - a->pos[k]) * s;
+          out[m].pos[k] = v[0]->pos[k] + (v[1]->pos[k] - v[0]->pos[k]) * s;
         }
         for (k = 0; k < nv; k++) {
-          out[m].var[k] = a->var[k] + (b->var[k] - a->var[k]) * s;
+          out[m].var[k] = v[0]->var[k] + (v[1]->var[k] - v[0]->var[k]) * s;
+        }
+        for (k = 0; k < d->nclip; k++) {
+          out[m].clip[k] = v[0]->clip[k] + (v[1]->clip[k] - v[0]->clip[k]) * s;
         }
         m++;
       }
@@ -1301,38 +1492,56 @@ static void nudge_slot(struct pd_draw *d, unsigned dst, const float *pos, const 
   float w = pos[3];
 
   memcpy(d->vvar[dst], var, sizeof(d->vvar[dst]));
-  d->vpos[dst][0] = pos[0] + dx * 2.0f / d->r->viewport[2] * w;
-  d->vpos[dst][1] = pos[1] - dy * 2.0f / d->r->viewport[3] * w;
+  d->vpos[dst][0] = pos[0] + dx * 2.0f / d->viewport[d->vp][2] * w;
+  d->vpos[dst][1] = pos[1] - dy * 2.0f / d->viewport[d->vp][3] * w;
   d->vpos[dst][2] = pos[2];
   d->vpos[dst][3] = w;
 }
 
-// one pixel's square around clip position c (w in c[3]) with varyings var: the pixel whose centre is at
-// target (px, py)
-static int pixel_square(struct pd_draw *d, uint32_t index, const float *c, const float *var) {
+// a square of size pixels around clip position c (w in c[3]) with varyings var
+static int pixel_square(struct pd_draw *d, uint32_t index, const float *c, const float *var, float size) {
+  float h = size / 2;
   int rc;
 
-  nudge_slot(d, 0, c, var, -0.5f, -0.5f);
-  nudge_slot(d, 1, c, var, 0.5f, -0.5f);
-  nudge_slot(d, 2, c, var, -0.5f, 0.5f);
+  nudge_slot(d, 0, c, var, -h, -h);
+  nudge_slot(d, 1, c, var, h, -h);
+  nudge_slot(d, 2, c, var, -h, h);
   if ((rc = setup_triangle(d, index)))
     return rc;
-  nudge_slot(d, 0, c, var, 0.5f, 0.5f);
+  nudge_slot(d, 0, c, var, h, h);
   return setup_triangle(d, index);
 }
 
-// a point (slot 0) as a one-pixel square, a line (slots 0, 1) one pixel per step of its major axis, start in
+// a point or a line's pixel at clip position c is inside the view volume and the clip distances
+static int kept(const struct pd_draw *d, const float *c, const float *clip) {
+  int clamp = d->x && (d->x->raster & PD_RASTER_CLAMP);
+  unsigned k;
+
+  for (k = 0; k < d->nclip; k++) {
+    if (!(clip[k] >= 0))
+      return 0;
+  }
+  return !d->x || (c[3] > 0 && (clamp || (c[2] >= 0 && c[2] <= c[3])));
+}
+
+// a point (slot 0) as a square, a line (slots 0, 1) one pixel per step of its major axis, start in
 // and end out: the pixels Metal draws (checked against M1)
 static int setup_point_or_line(struct pd_draw *d, uint32_t index, int line) {
-  const double *vp = d->r->viewport;
-  float a[4], b[4], va[PD_MAX_VARYINGS], vb[PD_MAX_VARYINGS];
+  const double *vp = d->viewport[d->vp];
+  float a[4], b[4], va[PD_MAX_VARYINGS], vb[PD_MAX_VARYINGS], clip[PD_MAX_CLIPS];
   float sa[2], sb[2], ddx, ddy;
   int rc, xmajor, n, k, start, end, dir;
 
   memcpy(a, d->vpos[0], sizeof(a));
   memcpy(va, d->vvar[0], sizeof(va));
-  if (!line)
-    return pixel_square(d, index, a, va);
+  if (!line) {
+    if (!kept(d, a, d->vclip[0]))
+      return 0;
+    d->psize = d->vsize[0] > 1 ? d->vsize[0] : 1;
+    rc = pixel_square(d, index, a, va, d->psize);
+    d->psize = 0;
+    return rc;
+  }
 
   memcpy(b, d->vpos[1], sizeof(b));
   memcpy(vb, d->vvar[1], sizeof(vb));
@@ -1379,10 +1588,15 @@ static int setup_point_or_line(struct pd_draw *d, uint32_t index, int line) {
     for (i = 0; i < PD_MAX_VARYINGS; i++) {
       var[i] = va[i] + (vb[i] - va[i]) * tt;
     }
+    for (i = 0; i < d->nclip; i++) {
+      clip[i] = d->vclip[0][i] + (d->vclip[1][i] - d->vclip[0][i]) * tt;
+    }
+    if (!kept(d, c, clip))
+      continue;
     // the clip position of that pixel's centre at the interpolated w
     c[0] = (float)(((px - vp[0]) / vp[2] * 2 - 1) * c[3]);
     c[1] = (float)((1 - (py - vp[1]) / vp[3] * 2) * c[3]);
-    if ((rc = pixel_square(d, index, c, var)))
+    if ((rc = pixel_square(d, index, c, var, 1)))
       return rc;
   }
 
@@ -1420,28 +1634,54 @@ static int check_draw(struct pd_draw *d) {
   return 0;
 }
 
-// the extension's state: textures with their layouts, depth/stencil, culling and scissor
+// the pixels viewport i's primitives may touch, scissor is NULL when it is off
+static void set_bounds(struct pd_draw *d, unsigned i, const double *vp, const uint32_t *scissor) {
+  double x0 = fmin(vp[0], vp[0] + vp[2]), y0 = fmin(vp[1], vp[1] + vp[3]);
+  double x1 = fmax(vp[0], vp[0] + vp[2]), y1 = fmax(vp[1], vp[1] + vp[3]);
+  int w = (int)d->r->tw, h = (int)d->r->th;
+
+  if (d->zs && (int)d->zw < w)
+    w = (int)d->zw;
+  if (d->zs && (int)d->zh < h)
+    h = (int)d->zh;
+  memcpy(d->viewport[i], vp, sizeof(d->viewport[i]));
+  if (x1 <= x0 || y1 <= y0)
+    x0 = y0 = 0, x1 = w, y1 = h;
+  // a pixel whose centre lies outside is never drawn, a multisampled one may still have samples inside
+  if (d->samples == 1)
+    x0 = ceil(x0 - 0.5), y0 = ceil(y0 - 0.5), x1 = ceil(x1 - 0.5), y1 = ceil(y1 - 0.5);
+  if (scissor) {
+    x0 = fmax(x0, scissor[0]), y0 = fmax(y0, scissor[1]);
+    x1 = fmin(x1, (double)scissor[0] + scissor[2]), y1 = fmin(y1, (double)scissor[1] + scissor[3]);
+  }
+  d->bounds[i].x0 = (int)fmax(floor(x0), 0), d->bounds[i].y0 = (int)fmax(floor(y0), 0);
+  d->bounds[i].x1 = (int)fmin(ceil(x1), w), d->bounds[i].y1 = (int)fmin(ceil(y1), h);
+}
+
+static void set_viewports(struct pd_draw *d) {
+  const struct PDDrawExt *x = d->x;
+  int scissor = x && (x->raster & PD_RASTER_SET) && (x->raster & PD_RASTER_SCISSOR);
+  unsigned i;
+
+  d->nviewports = d->nlayers = 1;
+  if (pd_draw_ext_full(x)) {
+    if (x->nviewports > 1)
+      d->nviewports = x->nviewports < PD_DRAW_VIEWPORTS ? x->nviewports : PD_DRAW_VIEWPORTS;
+    if (x->layers > 1)
+      d->nlayers = x->layers;
+  }
+  set_bounds(d, 0, d->r->viewport, scissor ? x->scissor : 0);
+  for (i = 1; i < d->nviewports; i++) {
+    set_bounds(d, i, x->viewports[i - 1], !scissor ? 0 : i < x->nscissors ? x->scissors[i - 1] : x->scissor);
+  }
+}
+
+// the extension's state: textures with their layouts, depth/stencil and culling
 static void apply_ext(struct pd_draw *d) {
   const struct PDDrawExt *x = d->x;
   const struct PDDrawRequest *r = d->r;
   unsigned t;
 
-  d->sx0 = d->sy0 = 0, d->sx1 = (int)r->tw, d->sy1 = (int)r->th;
-  // primitives are clipped to the viewport: pixels whose centres lie outside it are never drawn
-  {
-    double vx0 = r->viewport[0], vy0 = r->viewport[1], vx1 = vx0 + r->viewport[2], vy1 = vy0 + r->viewport[3], t;
-
-    if (vx1 < vx0)
-      t = vx0, vx0 = vx1, vx1 = t;
-    if (vy1 < vy0)
-      t = vy0, vy0 = vy1, vy1 = t;
-    if (vx1 > vx0 && vy1 > vy0) {
-      int x0 = (int)ceil(vx0 - 0.5), y0 = (int)ceil(vy0 - 0.5), x1 = (int)ceil(vx1 - 0.5), y1 = (int)ceil(vy1 - 0.5);
-
-      d->sx0 = x0 > d->sx0 ? x0 : d->sx0, d->sy0 = y0 > d->sy0 ? y0 : d->sy0;
-      d->sx1 = x1 < d->sx1 ? x1 : d->sx1, d->sy1 = y1 < d->sy1 ? y1 : d->sy1;
-    }
-  }
   memset(pd_blend_constant, 0, sizeof(pd_blend_constant));
   if (!x)
     return;
@@ -1462,26 +1702,15 @@ static void apply_ext(struct pd_draw *d) {
     // metal's default depth state compares always and writes nothing
     d->ztest = pd_fmt_is_depth(d->zfmt) && (x->depthState & PD_DEPTH_SET) &&
                ((x->depthState & 7) != 7 || (x->depthState & PD_DEPTH_WRITE));
-    d->stest = pd_fmt_has_stencil(d->zfmt) && ((x->stencil[0] | x->stencil[1]) & PD_STENCIL_ON);
+    if (pd_draw_ext_full(x) && x->stencilTex.w && x->stencilTex.fmt == PD_FMT_STENCIL8)
+      d->ss = d->base + x->stencilTex.off, d->sbpr = x->stencilTex.bpr;
+    d->stest = (d->ss || pd_fmt_has_stencil(d->zfmt)) && ((x->stencil[0] | x->stencil[1]) & PD_STENCIL_ON);
     if (!d->ztest && !d->stest)
       d->zs = 0;
-    if (d->zs) {
-      if (d->sx1 > (int)d->zw)
-        d->sx1 = (int)d->zw;
-      if (d->sy1 > (int)d->zh)
-        d->sy1 = (int)d->zh;
-    }
   }
 
-  if (x->raster & PD_RASTER_SET) {
+  if (x->raster & PD_RASTER_SET)
     d->cull = x->raster & 3, d->ccw = (x->raster & PD_RASTER_CCW) != 0;
-    if (x->raster & PD_RASTER_SCISSOR) {
-      int x0 = (int)x->scissor[0], y0 = (int)x->scissor[1];
-      int x1 = (int)(x->scissor[0] + x->scissor[2]), y1 = (int)(x->scissor[1] + x->scissor[3]);
-      d->sx0 = x0 > d->sx0 ? x0 : d->sx0, d->sy0 = y0 > d->sy0 ? y0 : d->sy0;
-      d->sx1 = x1 < d->sx1 ? x1 : d->sx1, d->sy1 = y1 < d->sy1 ? y1 : d->sy1;
-    }
-  }
 }
 
 // shades every primitive's vertices and queues its triangles, rastering whenever the batch fills
@@ -1525,6 +1754,11 @@ static int setup_draw(struct pd_draw *d) {
         d->have_first = 1;
       }
 
+      // the first vertex picks the primitive's layer and viewport
+      d->prim = tri / step, d->layer = d->vlayer[0], d->vp = d->vvp[0] < d->nviewports ? d->vvp[0] : 0;
+      if (d->layer >= d->nlayers)
+        continue;
+
       if (nv == 3) {
         d->culling = d->x && (d->x->raster & PD_RASTER_SET);
         rc = d->x ? clip_triangle(d, tri) : setup_triangle(d, tri);
@@ -1538,6 +1772,12 @@ static int setup_draw(struct pd_draw *d) {
   }
 
   return 0;
+}
+
+static uint32_t draw_samples = 1;
+
+uint32_t pd_num_samples(void) {
+  return draw_samples;
 }
 
 int pd_run_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t bsize, uint32_t serial) {
@@ -1562,7 +1802,12 @@ int pd_run_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t bsize, uint32_t
   if ((rc = check_draw(&d)))
     return rc;
 
+  d.samples = pd_draw_samples(d.x);
+  if (d.samples > 4 || d.samples == 3)
+    return PD_ERR_BAD_REQUEST;
+  draw_samples = d.samples;
   apply_ext(&d);
+  set_viewports(&d);
   link_varyings(&d);
   prepare_fragment(&d);
 
@@ -1577,6 +1822,14 @@ int pd_run_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t bsize, uint32_t
   frc = raster_prims(&d);
   if (rc || (rc = frc))
     return rc;
+
+  if (pd_draw_ext_full(d.x) && d.x->visibility && d.x->visibilityOff <= bsize && bsize - d.x->visibilityOff >= 8) {
+    uint64_t v;
+
+    memcpy(&v, base + d.x->visibilityOff, 8);
+    v = d.x->visibility == 1 ? v || d.visible : v + d.visible;
+    memcpy(base + d.x->visibilityOff, &v, 8);
+  }
 
   d.probe.texs = d.texs;
   pd_probe_end(&d.probe);

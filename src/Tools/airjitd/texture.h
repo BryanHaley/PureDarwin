@@ -74,6 +74,8 @@ enum {
   // ASTC 4x4, 16 bytes a block: only a GPU that decodes it takes these (no CPU decoder)
   PD_FMT_ASTC_4X4 = 55,
   PD_FMT_ASTC_4X4_SRGB = 56,
+  // the stencil of a DEPTH32F_S8 texture, as integers
+  PD_FMT_X32_S8 = 57,
   PD_FMT_COUNT
 };
 
@@ -91,7 +93,7 @@ struct PDTex {
   const uint8_t *data;
   uint32_t w, h, bpr, fmt;
   // from the request's PDTexLayout, type 0 when it sent none: level 0 of a 2D texture
-  uint32_t type, levels, slices, depth, sliceBytes;
+  uint32_t type, levels, slices, depth, sliceBytes, samples, swizzle;
   struct PDTexLevel level[PD_TEX_LEVELS];
 };
 
@@ -227,6 +229,8 @@ void pd_read_tex_lu(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, u
 void pd_write_tex_lu(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, uint32_t lod, const uint32_t *in);
 // what: 0 width, 1 height, 2 depth, 3 levels, 4 array length
 uint32_t pd_tex_query(const struct PDTex *t, uint32_t what, uint32_t lod);
+// the slice that holds a layer's sample
+uint32_t pd_ms_slice(const struct PDTex *t, uint32_t layer, uint32_t sample);
 void pd_read_tex(const struct PDTex *t, uint32_t x, uint32_t y, float *out);
 void pd_write_tex(const struct PDTex *t, uint32_t x, uint32_t y, const float *in);
 // integer textures by their integer values (a float in between loses bits above 2^24)

@@ -1,0 +1,27 @@
+--- a/include/Metal/MTLCompileOptions.h
++++ b/include/Metal/MTLCompileOptions.h
+@@ -37,8 +37,7 @@
+ 	MTLMathFloatingPointFunctionsPrecise = 1,
+ };
+ 
+-// on PureDarwin these options only take part through preprocessorMacros (part of the cache key and mslc's
+-// defines), mslc always compiles with fast math
++// on PureDarwin only preprocessorMacros, fastMathEnabled and mathMode take part
+ @interface MTLCompileOptions : NSObject <NSCopying>
+ 
+ @property(copy) NSDictionary<NSString*, NSObject*>* preprocessorMacros;
+--- a/src/Metal/MTLDevice.mm
++++ b/src/Metal/MTLDevice.mm
+@@ -184,9 +184,11 @@
+ 		return nil;
+ 	}
+ 
++	const char* math = options && (!options.fastMathEnabled || options.mathMode == MTLMathModeSafe) ? "safe" :
++	                   options && options.mathMode == MTLMathModeRelaxed ? "relaxed" : "fast";
+ 	const char* argv[] = { "/bin/sh", "-c", "export TMPDIR=\"$1\"; shift; exec /bin/sh \"$@\"", "mslc", tmp.fileSystemRepresentation,
+ 	                       compilerPath(), src.fileSystemRepresentation, "-o", lib.fileSystemRepresentation,
+-	                       "-include", macros.fileSystemRepresentation, NULL };
++	                       "-include", macros.fileSystemRepresentation, "-math", math, NULL };
+ 	posix_spawn_file_actions_t fa;
+ 	pid_t pid;
+ 	int status = 0;

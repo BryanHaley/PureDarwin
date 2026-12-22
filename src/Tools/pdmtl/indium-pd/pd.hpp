@@ -57,8 +57,9 @@ namespace IndiumPD {
 	public:
 		// managed: 1 managed storage, 2 private, 0 shared
 		Buffer(std::shared_ptr<Device> device, size_t length, int managed = 0);
-		// a placed buffer: length bytes at arena offset off, inside memory that backing keeps
-		Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing);
+		// a placed buffer: length bytes at arena offset off, inside memory that backing keeps. The app sees them at host
+		// when it brought its own pages
+		Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing, void *host = nullptr);
 		~Buffer() override;
 		std::shared_ptr<Indium::Device> device() override;
 		size_t length() const override { return _length; }
@@ -75,6 +76,7 @@ namespace IndiumPD {
 		uint32_t _off;
 		bool _owned = true;
 		int _managed = 0;
+		void *_host = nullptr;
 		std::shared_ptr<void> _backing;
 	};
 
@@ -125,7 +127,13 @@ namespace IndiumPD {
 		uint8_t *bytes() const;
 		size_t bytesPerRow() const { return _bpr; }
 		// level k of slice s (a 3D texture's z), and its row pitch
-		uint8_t *levelBytes(size_t level, size_t slice) const;
+		uint8_t *levelBytes(size_t level, size_t slice, size_t sample = 0) const;
+		// one level of one slice (a 3D texture's z) as a render target, false when it cannot be one. sampleBytes and
+		// layerBytes are the distances to its next sample and slice
+		bool describe(size_t level, size_t slice, struct PDDrawTex *t, uint32_t *sampleBytes, uint32_t *layerBytes) const;
+		size_t samples() const { return _samples; }
+		// a level's slices, or a 3D level's depth
+		size_t slices(size_t level) const;
 		size_t levelBytesPerRow(size_t level) const;
 		size_t levels() const { return _levels; }
 		// every byte it holds in the arena
@@ -153,7 +161,7 @@ namespace IndiumPD {
 		bool _cpuWritten = false;
 		std::unique_ptr<uint8_t[]> _handle;
 		size_t plan(const Indium::TextureDescriptor &desc);
-		size_t _levels = 1, _slices = 1, _sliceBytes = 0, _total = 0;
+		size_t _levels = 1, _slices = 1, _samples = 1, _sliceBytes = 0, _total = 0; // _sliceBytes: of one sample
 		uint32_t _levelOff[PD_TEX_LEVELS] = {};
 	};
 

@@ -14,9 +14,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <set>
+#include <vector>
 
 extern "C" {
 #include "raster.h"
+#include "texture.h"
 #include "vulkan/vk.h"
 }
 
@@ -417,63 +420,68 @@ namespace IndiumPD {
 	public:
 		RenderEncoder(std::shared_ptr<CommandBuffer> cb, const Indium::RenderPassDescriptor &pass): _cb(cb), _pass(pass) {
 			auto &c = pass.colorAttachments;
-			for (size_t i = 0; i < c.size() && i < 4; i++) {
+			_width = pass.renderTargetWidth, _height = pass.renderTargetHeight;
+			_layers = std::max<size_t>(pass.renderTargetArrayLength, 1);
+			_samples = std::max<size_t>(pass.defaultRasterSampleCount, 1);
+			for (size_t i = 0; i < c.size() && i < PD_DRAW_RTS; i++) {
 				auto t = asTexture(c[i].texture);
 				// a pass that only clears a surface still changes it
 				cb->noteSurfaceWrite(t);
-				if (!t || c[i].loadAction != Indium::LoadAction::Clear)
+				Target g = target(c[i], t);
+				if (!g.t.w)
+					continue;
+				_targets[i] = g;
+				noteSize(t, g);
+				if (c[i].loadAction != Indium::LoadAction::Clear)
 					continue;
 				Indium::ClearColor col = c[i].clearColor;
-				cb->add([t, col] { clear(t, col); });
+				cb->add([t, g, col] { clear(t, g, col); });
 			}
-			if (!c.empty() && c[0].texture) {
-				_viewport = { 0, 0, (double)c[0].texture->width(), (double)c[0].texture->height(), 0, 1 };
+			// a stencil attachment that isn't the depth's texture
+			if (pass.stencilAttachment && pass.stencilAttachment->texture && pass.depthAttachment && pass.depthAttachment->texture &&
+			    pass.stencilAttachment->texture != pass.depthAttachment->texture) {
+				_stencil = asTexture(pass.stencilAttachment->texture);
+				Target g = _stencilTarget = target(*pass.stencilAttachment, _stencil);
+				if (g.t.w)
+					noteSize(_stencil, g);
+				if (g.t.w && pass.stencilAttachment->loadAction == Indium::LoadAction::Clear)
+					cb->add([g, s = pass.stencilAttachment->clearStencil] {
+						g.each([=](const struct PDDrawTex &t) { pdmtl_fill_depth(&t, 1, s, PDMTL_CLEAR_STENCIL); });
+					});
 			}
-			// the depth and stencil attachments are one texture here: the depth one, else the stencil one
+			const Indium::RenderPassAttachmentDescriptor *z = nullptr;
 			if (pass.depthAttachment && pass.depthAttachment->texture)
-				_depth = asTexture(pass.depthAttachment->texture);
+				z = &*pass.depthAttachment;
 			else if (pass.stencilAttachment && pass.stencilAttachment->texture)
-				_depth = asTexture(pass.stencilAttachment->texture);
-			{
+				z = &*pass.stencilAttachment;
+			if (z) {
 				int which = (pass.depthAttachment && pass.depthAttachment->loadAction == Indium::LoadAction::Clear ? PDMTL_CLEAR_DEPTH : 0) |
 				            (pass.stencilAttachment && pass.stencilAttachment->loadAction == Indium::LoadAction::Clear ? PDMTL_CLEAR_STENCIL : 0);
 				float d = pass.depthAttachment ? (float)pass.depthAttachment->clearDepth : 1.0f;
 				unsigned s = pass.stencilAttachment ? pass.stencilAttachment->clearStencil : 0;
-				auto z = _depth;
-				struct PDDrawTex zt;
 
-				if (z && which && z->describe(&zt))
-					cb->add([zt, d, s, which] { pdmtl_fill_depth(&zt, d, s, which); });
+				_depth = asTexture(z->texture);
+				Target g = _targets[PD_DRAW_RTS] = target(*z, _depth);
+				if (g.t.w)
+					noteSize(_depth, g);
+				if (g.t.w && which)
+					cb->add([g, d, s, which] { g.each([=](const struct PDDrawTex &t) { pdmtl_fill_depth(&t, d, s, which); }); });
 			}
+			_viewports.push_back({ 0, 0, (double)_width, (double)_height, 0, 1 });
 		}
 
-		// a resolving attachment's single sample goes to its resolve texture once the pass's draws have run
+		// resolving attachments go to their resolve textures once the pass's draws have run
 		void endEncoding() override {
 			auto &c = _pass.colorAttachments;
-			auto cb = _cb.lock();
-			if (!cb)
-				return;
-			for (size_t i = 0; i < c.size(); i++) {
-				auto act = c[i].storeAction;
-				if (act != Indium::StoreAction::MultisampleResolve && act != Indium::StoreAction::StoreAndMultisampleResolve)
-					continue;
-				auto s = asTexture(c[i].texture), d = asTexture(c[i].resolveTexture);
-				size_t level = c[i].resolveLevel, slice = c[i].resolveSlice;
-				if (!s || !d || s == d || formatBytes(s->pixelFormat()) != formatBytes(d->pixelFormat()) || level >= d->levels())
-					continue;
-				cb->noteSurfaceWrite(d);
-				cb->add([s, d, level, slice] {
-					size_t bpp = formatBytes(s->pixelFormat());
-					size_t w = std::min(s->width(), std::max<size_t>(d->width() >> level, 1));
-					size_t h = std::min(s->height(), std::max<size_t>(d->height() >> level, 1));
-					s->pullSurface();
-					pdmtl_sync(s->offset(), s->totalBytes());
-					d->pullSurface();
-					pdmtl_sync(d->offset(), d->totalBytes());
-					for (size_t y = 0; y < h; y++)
-						memcpy(d->levelBytes(level, slice) + y * d->levelBytesPerRow(level), s->levelBytes(0, 0) + y * s->levelBytesPerRow(0), w * bpp);
-					pdmtl_dirty(d->offset(), d->totalBytes());
-				});
+			for (size_t i = 0; i < c.size() && i < PD_DRAW_RTS; i++)
+				resolve(c[i], _targets[i], PDMTL_RESOLVE_AVERAGE);
+			if (_pass.depthAttachment)
+				resolve(*_pass.depthAttachment, _targets[PD_DRAW_RTS], PDMTL_RESOLVE_DEPTH + (int)_pass.depthAttachment->depthResolveFilter);
+			if (_pass.stencilAttachment) {
+				int filter = 0;
+				if (_pass.stencilAttachment->stencilResolveFilter == Indium::MultisampleStencilResolveFilter::DepthResolvedSample && _pass.depthAttachment)
+					filter = (int)_pass.depthAttachment->depthResolveFilter;
+				resolve(*_pass.stencilAttachment, _stencil ? _stencilTarget : _targets[PD_DRAW_RTS], PDMTL_RESOLVE_STENCIL + filter);
 			}
 		}
 
@@ -494,33 +502,39 @@ namespace IndiumPD {
 		void setCullMode(Indium::CullMode m) override { _cull = (uint32_t)m & 3; }
 		void setDepthBias(float bias, float slope, float clamp) override { _bias[0] = bias, _bias[1] = slope, _bias[2] = clamp; }
 		void setDepthClipMode(Indium::DepthClipMode m) override { _clamp = m == Indium::DepthClipMode::Clamp; }
-		void setViewport(const Indium::Viewport &v) override { _viewport = v; }
+		void setViewport(const Indium::Viewport &v) override { _viewports.assign(1, v); }
 		void setViewports(const Indium::Viewport *v, size_t count) override {
 			if (count)
-				_viewport = v[0];
+				_viewports.assign(v, v + std::min<size_t>(count, PD_DRAW_VIEWPORTS));
 		}
-		void setViewports(const std::vector<Indium::Viewport> &v) override {
-			if (!v.empty())
-				_viewport = v[0];
-		}
-		void setScissorRect(const Indium::ScissorRect &r) override {
-			_scissor[0] = (uint32_t)r.x, _scissor[1] = (uint32_t)r.y, _scissor[2] = (uint32_t)r.width, _scissor[3] = (uint32_t)r.height;
-			_scissorOn = true;
-		}
+		void setViewports(const std::vector<Indium::Viewport> &v) override { setViewports(v.data(), v.size()); }
+		void setScissorRect(const Indium::ScissorRect &r) override { _scissors.assign(1, r); }
 		void setScissorRects(const Indium::ScissorRect *r, size_t count) override {
 			if (count)
-				setScissorRect(r[0]);
+				_scissors.assign(r, r + std::min<size_t>(count, PD_DRAW_VIEWPORTS));
 		}
-		void setScissorRects(const std::vector<Indium::ScissorRect> &r) override {
-			if (!r.empty())
-				setScissorRect(r[0]);
-		}
+		void setScissorRects(const std::vector<Indium::ScissorRect> &r) override { setScissorRects(r.data(), r.size()); }
 		void setBlendColor(float r, float g, float b, float a) override { _blendColor[0] = r, _blendColor[1] = g, _blendColor[2] = b, _blendColor[3] = a; }
 		void setDepthStencilState(std::shared_ptr<Indium::DepthStencilState> s) override { _ds = std::dynamic_pointer_cast<DepthStencilState>(s); }
 		void setTriangleFillMode(Indium::TriangleFillMode m) override { _lines = m == Indium::TriangleFillMode::Lines; }
 		void setStencilReferenceValue(uint32_t v) override { _sref[0] = _sref[1] = v; }
 		void setStencilReferenceValue(uint32_t front, uint32_t back) override { _sref[0] = front, _sref[1] = back; }
-		void setVisibilityResultMode(Indium::VisibilityResultMode, size_t) override {}
+		void setVisibilityResultMode(Indium::VisibilityResultMode mode, size_t offset) override {
+			auto b = asBuffer(_pass.visibilityResultBuffer);
+			auto cb = _cb.lock();
+
+			_visibility = b && offset + 8 <= b->length() ? (uint32_t)mode : 0;
+			if (!_visibility || !cb)
+				return;
+			_visibilityOff = b->offset() + (uint32_t)offset;
+			// a pass starts each count it writes at 0
+			if (_counted.insert(_visibilityOff).second)
+				cb->add([b, off = _visibilityOff] {
+					pdmtl_sync(off, 8);
+					memset(pdmtl_arena() + off, 0, 8);
+					pdmtl_modified(off, 8);
+				});
+		}
 
 		void drawPrimitives(Indium::PrimitiveType type, size_t start, size_t count, size_t instances, size_t baseInstance) override {
 			draw(type, count, instances, 0, false, 2, (uint32_t)start, 0, (uint32_t)baseInstance);
@@ -630,18 +644,70 @@ namespace IndiumPD {
 		void useResources(const std::vector<std::shared_ptr<Indium::Resource>> &, Indium::ResourceUsage) override {}
 
 	private:
+		// a level of an attachment, and the distances to its other samples and layers
+		struct Target {
+			struct PDDrawTex t = {};
+			uint32_t samples = 1, layers = 1, sampleBytes = 0, layerBytes = 0;
+
+			struct PDDrawTex at(uint32_t layer, uint32_t sample) const {
+				struct PDDrawTex p = t;
+
+				p.off += layer * layerBytes + sample * sampleBytes;
+				return p;
+			}
+			template <class F> void each(F f) const {
+				for (uint32_t i = 0; i < layers * samples; i++)
+					f(at(i / samples, i % samples));
+			}
+		};
+
+		Target target(const Indium::RenderPassAttachmentDescriptor &a, const std::shared_ptr<Texture> &t) const {
+			Target g;
+			size_t slice = a.slice + a.depthPlane;
+
+			if (!t || !t->describe(a.level, slice, &g.t, &g.sampleBytes, &g.layerBytes))
+				return Target();
+			g.samples = (uint32_t)t->samples();
+			g.layers = (uint32_t)std::min(_layers, t->slices(a.level) - slice);
+			return g;
+		}
+
+		// the pass is as large as its smallest attachment
+		void noteSize(const std::shared_ptr<Texture> &t, const Target &g) {
+			_width = _width ? std::min<size_t>(_width, g.t.w) : g.t.w, _height = _height ? std::min<size_t>(_height, g.t.h) : g.t.h;
+			_samples = t->samples();
+		}
+
 		// LoadAction::Clear, before the pass's first draw
-		static void clear(std::shared_ptr<Texture> t, Indium::ClearColor c) {
-			struct PDDrawTex d;
+		static void clear(std::shared_ptr<Texture> t, const Target &g, Indium::ClearColor c) {
 			double v[4] = { c.red, c.green, c.blue, c.alpha };
 
 			if (t->drawable()) {
 				pdmtl_clear(t->drawable(), (float)v[0], (float)v[1], (float)v[2], (float)v[3]);
 				return;
 			}
-			if (!t->describe(&d))
+			g.each([&](const struct PDDrawTex &p) { pdmtl_fill(&p, v); });
+		}
+
+		void resolve(const Indium::RenderPassAttachmentDescriptor &a, const Target &from, int how) {
+			auto s = asTexture(a.texture), d = asTexture(a.resolveTexture);
+			auto cb = _cb.lock();
+			Target to;
+			size_t slice = a.resolveSlice + a.resolveDepthPlane;
+
+			if ((a.storeAction != Indium::StoreAction::MultisampleResolve && a.storeAction != Indium::StoreAction::StoreAndMultisampleResolve) ||
+			    !cb || !s || !d || s == d || !from.t.w || formatBytes(s->pixelFormat()) != formatBytes(d->pixelFormat()) ||
+			    !d->describe(a.resolveLevel, slice, &to.t, &to.sampleBytes, &to.layerBytes))
 				return;
-			pdmtl_fill(&d, v);
+			to.layers = (uint32_t)std::min<size_t>(from.layers, d->slices(a.resolveLevel) - slice);
+			cb->noteSurfaceWrite(d);
+			cb->add([s, d, from, to, how] {
+				s->pullSurface(), d->pullSurface();
+				for (uint32_t i = 0; i < to.layers; i++) {
+					auto src = from.at(i, 0), dst = to.at(i, 0);
+					pdmtl_resolve(&src, from.samples, from.sampleBytes, &dst, how);
+				}
+			});
 		}
 
 	public:
@@ -719,14 +785,40 @@ namespace IndiumPD {
 				struct PDDrawExt *x = &r.ext;
 
 				x->magic = PD_EXT_MAGIC, x->size = sizeof(*x);
-				if (_depth && _depth->describe(&x->depth))
+				if (_targets[PD_DRAW_RTS].t.w && _depth->describe(&x->depth)) {
+					x->depth = _targets[PD_DRAW_RTS].t;
 					cb->keepResource(_depth);
+				}
 				x->depthState = _ds ? _ds->depthWord() : 0;
 				x->stencil[0] = _ds ? _ds->stencilWord(false) : 0, x->stencil[1] = _ds ? _ds->stencilWord(true) : 0;
 				x->stencilRef = (_sref[0] & 0xff) | (_sref[1] & 0xff) << 8;
 				x->raster = PD_RASTER_SET | _cull | (_ccw ? PD_RASTER_CCW : 0) | (_lines ? PD_RASTER_LINES : 0) | (_clamp ? PD_RASTER_CLAMP : 0) |
-				            (_scissorOn ? PD_RASTER_SCISSOR : 0);
-				memcpy(x->scissor, _scissor, sizeof(x->scissor));
+				            (_scissors.empty() ? 0 : PD_RASTER_SCISSOR);
+				for (size_t i = 0; i < _scissors.size(); i++) {
+					uint32_t *q = i ? x->scissors[i - 1] : x->scissor;
+					q[0] = (uint32_t)_scissors[i].x, q[1] = (uint32_t)_scissors[i].y;
+					q[2] = (uint32_t)_scissors[i].width, q[3] = (uint32_t)_scissors[i].height;
+				}
+				for (size_t i = 0; i < _viewports.size(); i++) {
+					auto &v = _viewports[i];
+					double q[6] = { v.originX, v.originY, v.width, v.height, v.znear, v.zfar };
+					memcpy(i ? x->viewports[i - 1] : r.viewport, q, sizeof(q));
+				}
+				x->nviewports = (uint32_t)_viewports.size(), x->nscissors = (uint32_t)_scissors.size();
+				x->samples = (uint32_t)_samples, x->layers = (uint32_t)_layers;
+				x->alpha = (desc.alphaToCoverageEnabled ? PD_ALPHA_COVERAGE : 0) | (desc.alphaToOneEnabled ? PD_ALPHA_ONE : 0);
+				for (size_t i = 0; i <= PD_DRAW_RTS; i++)
+					x->sampleBytes[i] = _targets[i].sampleBytes, x->layerBytes[i] = _targets[i].layerBytes;
+				if (_stencilTarget.t.w && ((x->stencil[0] | x->stencil[1]) & PD_STENCIL_ON)) {
+					auto &g = _stencilTarget;
+					cb->keepResource(_stencil);
+					// alone it can take the depth's place, which Vulkan draws with
+					if (!(x->depthState & PD_DEPTH_SET) || (x->depthState & (7 | PD_DEPTH_WRITE)) == 7)
+						x->depth = g.t, x->sampleBytes[PD_DRAW_RTS] = g.sampleBytes, x->layerBytes[PD_DRAW_RTS] = g.layerBytes;
+					else
+						x->stencilTex = g.t, x->stencilSampleBytes = g.sampleBytes, x->stencilLayerBytes = g.layerBytes;
+				}
+				x->visibility = _visibility, x->visibilityOff = _visibilityOff;
 				memcpy(x->blendColor, _blendColor, sizeof(x->blendColor));
 				x->depthBias = _bias[0], x->depthSlope = _bias[1], x->depthBiasClamp = _bias[2];
 				x->firstVertex = firstVertex, x->baseInstance = baseInstance, x->baseVertex = baseVertex;
@@ -751,11 +843,12 @@ namespace IndiumPD {
 
 			// colour attachment 0 is the target, 1-3 ride in rt[]
 			auto &c = _pass.colorAttachments;
-			for (size_t i = 0; i < c.size() && i < 4; i++) {
-				struct PDDrawTex d;
+			for (size_t i = 0; i < c.size() && i < PD_DRAW_RTS; i++) {
 				auto t = asTexture(c[i].texture);
-				if (!t || !t->describe(&d))
+				struct PDDrawTex d;
+				if (!_targets[i].t.w || !t->describe(&d))
 					continue;
+				d = _targets[i].t;
 				cb->keepResource(t);
 				if (i == 0) {
 					r.targetOff = d.off, r.tw = d.w, r.th = d.h, r.tbpr = d.bpr, r.tfmt = d.fmt;
@@ -765,23 +858,13 @@ namespace IndiumPD {
 					r.rtBlend[i] = _pipeline->blend(i);
 				}
 			}
-			// a depth-only pass: the depth texture sizes the draw and nothing takes colour
-			if (!r.tw && r.ext.depth.w) {
-				r.targetOff = r.ext.depth.off, r.tw = r.ext.depth.w, r.th = r.ext.depth.h;
-				r.tbpr = r.ext.depth.bpr, r.tfmt = r.ext.depth.fmt;
+			// without attachment 0 the pass's size is the draw's
+			if (!r.tw) {
+				r.tw = (uint32_t)_width, r.th = (uint32_t)_height;
 				r.ext.raster |= PD_RASTER_NOCOLOR;
 			}
-			if (!r.tw) {
-				auto t0 = c.empty() ? nullptr : c[0].texture;
-				auto p0 = asTexture(t0);
-				fprintf(stderr, "indium-pd: colour attachment 0: %s, type %d, format %d, %zux%zu, %zu samples\n",
-				        !t0 ? "none" : !p0 ? "not ours" : "ours", t0 ? (int)t0->textureType() : -1, t0 ? (int)t0->pixelFormat() : -1,
-				        t0 ? t0->width() : 0, t0 ? t0->height() : 0, t0 ? t0->sampleCount() : 0);
-				return report("draw without a usable colour attachment 0", -1);
-			}
-			r.viewport[0] = _viewport.originX, r.viewport[1] = _viewport.originY;
-			r.viewport[2] = _viewport.width, r.viewport[3] = _viewport.height;
-			r.viewport[4] = _viewport.znear, r.viewport[5] = _viewport.zfar;
+			if (!r.tw || !r.th)
+				return report("draw in a pass without a size", -1);
 			// the index and argument buffers live until the draw has run, as a command buffer keeps what it uses
 			if (patches)
 				cb->add([r, patches, buffer = cb.get()]() mutable {
@@ -839,12 +922,13 @@ namespace IndiumPD {
 			// the implicit imageblock: the pass's colour attachments, tiled from attachment 0's size
 			for (size_t i = 0; i < c.size() && i < 4; i++) {
 				auto t = asTexture(c[i].texture);
-				if (!t || !t->describe(&r.rt[i]))
+				if (!_targets[i].t.w || !t->describe(&r.rt[i]))
 					continue;
+				r.rt[i] = _targets[i].t;
 				cb->keepResource(t);
 				if (i == 0) {
-					r.tilesX = (uint32_t)((t->width() + PD_TILE_SIZE - 1) / PD_TILE_SIZE);
-					r.tilesY = (uint32_t)((t->height() + PD_TILE_SIZE - 1) / PD_TILE_SIZE);
+					r.tilesX = (r.rt[0].w + PD_TILE_SIZE - 1) / PD_TILE_SIZE;
+					r.tilesY = (r.rt[0].h + PD_TILE_SIZE - 1) / PD_TILE_SIZE;
 				}
 			}
 			cb->add([r]() mutable { runTile(r); });
@@ -859,7 +943,13 @@ namespace IndiumPD {
 		std::weak_ptr<CommandBuffer> _cb;
 		Indium::RenderPassDescriptor _pass;
 		std::shared_ptr<RenderPipelineState> _pipeline;
-		Indium::Viewport _viewport {};
+		std::vector<Indium::Viewport> _viewports;
+		std::vector<Indium::ScissorRect> _scissors;
+		Target _targets[PD_DRAW_RTS + 1]; // the last one is depth and stencil
+		Target _stencilTarget; // the stencil's when it isn't the depth's texture
+		size_t _width = 0, _height = 0, _layers = 1, _samples = 1;
+		uint32_t _visibility = 0, _visibilityOff = 0;
+		std::set<uint32_t> _counted;
 		// vertex buffers only the vertex descriptor reads (stage_in) may sit above the request's slots (sokol puts
 		// them at 23 up): each moves to a free low slot, with its attributes and layout
 		void remapVertexBuffers(struct PDDrawRequest &r, struct PDDrawExt *x) {
@@ -885,11 +975,11 @@ namespace IndiumPD {
 		}
 
 		Binding _vbuf[PD_METAL_BUFS], _fbuf[PD_METAL_BUFS];
-		std::shared_ptr<Texture> _ftex[PD_DRAW_TEXS], _vtex[PD_DRAW_TEXS], _depth;
+		std::shared_ptr<Texture> _ftex[PD_DRAW_TEXS], _vtex[PD_DRAW_TEXS], _depth, _stencil;
 		uint32_t _samp[16] = {}, _vsamp[16] = {};
 		std::shared_ptr<DepthStencilState> _ds;
-		uint32_t _cull = 0, _scissor[4] = {}, _sref[2] = {};
-		bool _ccw = false, _clamp = false, _lines = false, _scissorOn = false;
+		uint32_t _cull = 0, _sref[2] = {};
+		bool _ccw = false, _clamp = false, _lines = false;
 		float _blendColor[4] = {}, _bias[3] = {};
 	};
 
@@ -1026,9 +1116,18 @@ namespace IndiumPD {
 			});
 		}
 		void copy(std::shared_ptr<Indium::Buffer> src, size_t srcOff, size_t srcBpr, size_t srcBpi, Indium::Size size,
-		          std::shared_ptr<Indium::Texture> dst, size_t slice, size_t level, Indium::Origin origin, Indium::BlitOption) override {
+		          std::shared_ptr<Indium::Texture> dst, size_t slice, size_t level, Indium::Origin origin, Indium::BlitOption options) override {
 			auto s = asBuffer(src);
 			auto d = asTexture(dst);
+			if (combinedDepth(d->pixelFormat()) && options != Indium::BlitOption::None)
+				return add([=] {
+					if (level >= d->levels())
+						return;
+					pdmtl_sync(s->offset(), (uint32_t)s->length());
+					pdmtl_sync(d->offset(), d->totalBytes());
+					copyPlane(d, slice, level, origin, size, (uint8_t *)s->contents() + srcOff, srcBpr, options, true);
+					pdmtl_dirty(d->offset(), d->totalBytes());
+				}, d);
 			add([=] {
 				pdmtl_sync(s->offset(), (uint32_t)s->length());
 				d->pullSurface();
@@ -1047,42 +1146,16 @@ namespace IndiumPD {
 		          size_t dstOff, size_t dstBpr, size_t dstBpi, Indium::BlitOption options) override {
 			auto s = asTexture(src);
 			auto d = asBuffer(dst);
-			auto f = s->pixelFormat();
-			bool combined = f == Indium::PixelFormat::Depth32Float_Stencil8 || f == Indium::PixelFormat::Depth24Unorm_Stencil8;
-
-			// one plane of a combined depth/stencil texture: depth as float32, stencil as a byte
-			if (combined && options != Indium::BlitOption::None) {
-				bool depthPlane = (options & Indium::BlitOption::DepthFromDepthStencil) == Indium::BlitOption::DepthFromDepthStencil;
-				add([=] {
-					size_t bpp = formatBytes(f);
+			if (combinedDepth(s->pixelFormat()) && options != Indium::BlitOption::None)
+				return add([=] {
 					if (level >= s->levels())
 						return;
-					s->pullSurface();
 					pdmtl_sync(s->offset(), s->totalBytes());
 					pdmtl_sync(d->offset(), (uint32_t)d->length());
-					for (size_t y = 0; y < size.height; y++) {
-						const uint8_t *row = s->levelBytes(level, slice) + (origin.y + y) * s->levelBytesPerRow(level) + origin.x * bpp;
-						uint8_t *out = (uint8_t *)d->contents() + dstOff + y * dstBpr;
-
-						for (size_t x = 0; x < size.width; x++) {
-							const uint8_t *p = row + x * bpp;
-							uint32_t w;
-
-							if (!depthPlane) {
-								out[x] = f == Indium::PixelFormat::Depth32Float_Stencil8 ? p[4] : p[3];
-							} else if (f == Indium::PixelFormat::Depth32Float_Stencil8) {
-								memcpy(out + x * 4, p, 4);
-							} else {
-								float v;
-								memcpy(&w, p, 4);
-								v = (w & 0xffffff) / 16777215.0f;
-								memcpy(out + x * 4, &v, 4);
-							}
-						}
-					}
+					copyPlane(s, slice, level, origin, size, (uint8_t *)d->contents() + dstOff, dstBpr, options, false);
+					if (dstOff < d->length())
+						pdmtl_modified(d->offset() + (uint32_t)dstOff, (uint32_t)std::min(size.height * dstBpr, d->length() - dstOff));
 				});
-				return;
-			}
 			add([=] {
 				// in blocks for a compressed format: the buffer's rows are then rows of blocks
 				auto pf = s->pixelFormat();
@@ -1124,8 +1197,9 @@ namespace IndiumPD {
 		          size_t dlevel, size_t sliceCount, size_t levelCount) override {
 			for (size_t k = 0; k < levelCount; k++) {
 				size_t w = std::max<size_t>(src->width() >> (slevel + k), 1), h = std::max<size_t>(src->height() >> (slevel + k), 1);
+				size_t z = src->textureType() == Indium::TextureType::e3D ? std::max<size_t>(src->depth() >> (slevel + k), 1) : 1;
 				for (size_t i = 0; i < sliceCount; i++)
-					copy(src, sslice + i, slevel + k, Indium::Origin { 0, 0, 0 }, Indium::Size { w, h, 1 }, dst, dslice + i, dlevel + k,
+					copy(src, sslice + i, slevel + k, Indium::Origin { 0, 0, 0 }, Indium::Size { w, h, z }, dst, dslice + i, dlevel + k,
 					     Indium::Origin { 0, 0, 0 });
 			}
 		}
@@ -1156,9 +1230,15 @@ namespace IndiumPD {
 						fprintf(stderr, "indium-pd: texture copy of %zux%zu rows at %zu,%zu to %zu,%zu is not inside both levels (%zux%zu to %zux%zu), cut to %zux%zu\n",
 						        row, rows, sx, sy, dx, dy, sw, sh, dw, dh, n, r);
 				}
-				for (size_t y = 0; y < r; y++) {
-					memcpy(d->levelBytes(dlevel, dslice) + (dy + y) * d->levelBytesPerRow(dlevel) + dx,
-					       s->levelBytes(slevel, sslice) + (sy + y) * s->levelBytesPerRow(slevel) + sx, n);
+				// a 3D texture's slices are its depth
+				size_t sz = sslice + so.z, dz = dslice + dorg.z, depth = size.depth ? size.depth : 1;
+				for (size_t z = 0; z < depth && sz + z < s->slices(slevel) && dz + z < d->slices(dlevel); z++) {
+					for (size_t k = 0; k < s->samples() && k < d->samples(); k++) {
+						for (size_t y = 0; y < r; y++) {
+							memcpy(d->levelBytes(dlevel, dz + z, k) + (dy + y) * d->levelBytesPerRow(dlevel) + dx,
+							       s->levelBytes(slevel, sz + z, k) + (sy + y) * s->levelBytesPerRow(slevel) + sx, n);
+						}
+					}
 				}
 				pdmtl_dirty(d->offset(), d->totalBytes());
 			}, d);
@@ -1183,6 +1263,36 @@ namespace IndiumPD {
 		}
 
 	private:
+		static bool combinedDepth(Indium::PixelFormat f) {
+			return f == Indium::PixelFormat::Depth32Float_Stencil8 || f == Indium::PixelFormat::Depth24Unorm_Stencil8;
+		}
+
+		// one plane of a combined depth and stencil texture, to or from a buffer: depth as float32, stencil as a byte
+		static void copyPlane(const std::shared_ptr<Texture> &t, size_t slice, size_t level, Indium::Origin origin, Indium::Size size,
+		                      uint8_t *buffer, size_t bpr, Indium::BlitOption options, bool toTexture) {
+			bool depth = (options & Indium::BlitOption::DepthFromDepthStencil) == Indium::BlitOption::DepthFromDepthStencil;
+			size_t bpp = formatBytes(t->pixelFormat());
+			unsigned fmt = (unsigned)pdFormat(t->pixelFormat());
+
+			for (size_t y = 0; y < size.height; y++) {
+				uint8_t *row = t->levelBytes(level, slice) + (origin.y + y) * t->levelBytesPerRow(level) + origin.x * bpp;
+
+				for (size_t x = 0; x < size.width; x++) {
+					uint8_t *px = row + x * bpp, *b = buffer + y * bpr + x * (depth ? 4 : 1);
+					float v;
+
+					if (!depth && toTexture)
+						pd_stencil_store(fmt, px, *b);
+					else if (!depth)
+						*b = pd_stencil_load(fmt, px);
+					else if (toTexture)
+						memcpy(&v, b, 4), pd_depth_store(fmt, px, v);
+					else
+						v = pd_depth_load(fmt, px), memcpy(b, &v, 4);
+				}
+			}
+		}
+
 		void add(Job job, std::shared_ptr<Texture> written = nullptr) {
 			if (auto cb = _cb.lock()) {
 				cb->add(std::move(job));

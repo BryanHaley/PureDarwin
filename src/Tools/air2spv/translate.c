@@ -1197,6 +1197,9 @@ static uint32_t binop(struct a2s *a, LLVMValueRef in, LLVMOpcode op) {
   default: a2s_fail(a, "binary opcode %d", (int)op);
   }
 
+  // without fast math the driver may not rearrange it either
+  if (LLVMCanValueUseFastMathFlags(in) && !(LLVMGetFastMathFlags(in) & LLVMFastMathAllowReassoc))
+    spv_deco(&a->s, r, SpvDecorationNoContraction, 0);
   return half ? a2s_quantize(a, t, r) : r;
 }
 

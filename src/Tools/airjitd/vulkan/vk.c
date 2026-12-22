@@ -4314,6 +4314,33 @@ static VkImageView res_view(struct img *im, int view) {
   return im->tv[view];
 }
 
+// a view of a sampled image with an MTLTextureSwizzle in each byte of swizzle
+static VkImageView swizzled_view(const struct img *im, int view, uint32_t swizzle) {
+  static const VkComponentSwizzle to[6] = { VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
+                                            VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A };
+  VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+  VkComponentSwizzle c[4];
+  VkImageView v;
+
+  if (arena.nview == 64)
+    decline("too many image views");
+  for (unsigned k = 0; k < 4; k++) {
+    unsigned w = swizzle >> (8 * k) & 0xff;
+    // A8 is an R8 image
+    if (im->t.fmt == 2 && w > 1)
+      w = w == 5 ? 2 : 0;
+    c[k] = to[w < 6 ? w : 0];
+  }
+  vi.image = im->i, vi.format = im->f, vi.viewType = (VkImageViewType)view;
+  vi.components.r = c[0], vi.components.g = c[1], vi.components.b = c[2], vi.components.a = c[3];
+  vi.subresourceRange.aspectMask = im->t.fmt < NFMTS && fmts[im->t.fmt].kind == 'd' ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+  vi.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+  vi.subresourceRange.layerCount = view == VK_IMAGE_VIEW_TYPE_2D || view == VK_IMAGE_VIEW_TYPE_3D ? 1 : VK_REMAINING_ARRAY_LAYERS;
+  CK(vkCreateImageView(dev, &vi, 0, &v));
+  arena.view[arena.nview++] = v;
+  return v;
+}
+
 static struct img *res_depth(uint8_t *base, uint32_t bsize, const struct PDDrawTex *t, struct resident **out) {
   int fresh;
   struct resident *r = res_slot(t->off, t->bpr * t->h, layout_key(t, 0, 0x7a), RES_DEPTH, &fresh);
@@ -5320,7 +5347,16 @@ static void bind_stage_one(struct stage_res *s, const struct a2s_resource *r, ui
       }
       {
         const struct PDTexLayout *l = layouts && (layouts[r->metal].flags & PD_TEXLAYOUT_SET) ? &layouts[r->metal] : 0;
+        struct PDTexLayout plain;
+        uint32_t swizzle = l ? l->swizzle : 0;
         int view = view_type(r);
+
+        // the image is the texture's, only the view is swizzled
+        if (swizzle) {
+          if (r->storage)
+            decline("swizzled texture %u written by a shader", r->metal);
+          plain = *l, plain.swizzle = 0, l = &plain;
+        }
 
         if (!l && view != VK_IMAGE_VIEW_TYPE_2D && view != VK_IMAGE_VIEW_TYPE_3D)
           decline("texture %u is an array or cube without a layout", r->metal);
@@ -5348,6 +5384,8 @@ static void bind_stage_one(struct stage_res *s, const struct a2s_resource *r, ui
           if (l && r->levels)
             level_views(&jobimgs[njobimgs], r, view);
         }
+        if (swizzle)
+          jobimgs[njobimgs].v = swizzled_view(&jobimgs[njobimgs], view, swizzle);
       }
       s->imgs[r->metal] = &jobimgs[njobimgs++];
       if (r->levels && !s->scratch) {
@@ -5586,22 +5624,22 @@ static VkDescriptorSet alloc_set(VkDescriptorSetLayout l) {
 // spec constants: 0-2 the threadgroup, 8-10 the workgroup, 3-4 tile size, 16 + i bound sampler i
 // addresses texels
 struct spec {
-  VkSpecializationMapEntry e[32];
-  uint32_t v[32];
+  VkSpecializationMapEntry e[64];
+  uint32_t v[64];
   VkSpecializationInfo info;
 };
 
 static void spec_add(struct spec *sp, uint32_t id, uint32_t v) {
   unsigned n = sp->info.mapEntryCount;
 
-  if (n == 32)
+  if (n == 64)
     return;
   sp->e[n].constantID = id, sp->e[n].offset = n * 4, sp->e[n].size = 4, sp->v[n] = v;
   sp->info.mapEntryCount = n + 1, sp->info.dataSize = (n + 1) * 4;
 }
 
 static VkSpecializationInfo *spec_init(struct spec *sp, const struct a2s_reflect *r, const uint32_t *samp,
-                                       const struct PDDrawTex *texs) {
+                                       const struct PDDrawTex *texs, const struct PDTexLayout *layouts) {
   memset(sp, 0, sizeof(*sp));
   sp->info.pMapEntries = sp->e, sp->info.pData = sp->v;
   for (unsigned i = 0; i < r->nres; i++) {
@@ -5610,6 +5648,8 @@ static VkSpecializationInfo *spec_init(struct spec *sp, const struct a2s_reflect
       spec_add(sp, x->spec_id, (uint32_t)sampler_pixel(x->metal < 16 ? samp[x->metal] : 0));
     if (x->kind == A2S_RES_TEXTURE && x->unorm_spec && texs && x->metal < 16 && texs[x->metal].fmt < NFMTS)
       spec_add(sp, A2S_SPEC_UNORM + x->metal, fmts[texs[x->metal].fmt].kind == 'n');
+    if (x->kind == A2S_RES_TEXTURE && x->ms && layouts && x->metal < 16 && layouts[x->metal].samples > 1)
+      spec_add(sp, A2S_SPEC_SAMPLES + x->metal, layouts[x->metal].samples);
     if (x->kind == A2S_RES_TEXTURE && x->bgra_spec && texs && x->metal < 16)
       spec_add(sp, A2S_SPEC_BGRA + x->metal, (uint32_t)bgra_as_rgba(x, &texs[x->metal]));
   }
@@ -5776,7 +5816,7 @@ static int compute_like(uint8_t *base, uint32_t bsize, const uint8_t *mtl, uint3
   pd_vk_last.upload += now_us() - t0;
 
   t0 = now_us();
-  spec_init(&sp, sh->refl, samp, texs);
+  spec_init(&sp, sh->refl, samp, texs, layouts);
   for (k = 0; k < 3; k++) {
     spec_add(&sp, k, tpg[k]);
     spec_add(&sp, A2S_SPEC_PHYS_SIZE + k, phys[k]);
@@ -6512,6 +6552,14 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
     decline("metallib outside the bridge");
   if (q->prim > PD_PRIM_TRIANGLE_STRIP || !q->count)
     decline("primitive %u count %u", q->prim, q->count);
+  if (pd_draw_samples(x) > 1)
+    decline("%u samples", x->samples);
+  if (pd_draw_ext_full(x) && (x->layers > 1 || x->nviewports > 1 || x->visibility || x->alpha))
+    decline("layers, viewports, visibility results or alpha to coverage");
+  if (pd_draw_ext_full(x) && x->stencilTex.w)
+    decline("depth and stencil in two textures");
+  if (x && (x->raster & PD_RASTER_SET) && (x->raster & PD_RASTER_NOCOLOR) && (!x->depth.w || q->rt[1].w || q->rt[2].w || q->rt[3].w))
+    decline("no colour attachment 0");
   if ((q->prim == PD_PRIM_LINES || q->prim == PD_PRIM_LINE_STRIP) && !lim.bresenham)
     decline("lines without diamond exit rasterization");
   unknown_pixel = 0;
@@ -6718,8 +6766,8 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   pd_vk_last.upload += now_us() - t0;
 
   t0 = now_us();
-  spec_init(&vsp, vs->refl, x ? x->vsamp : q->samp, x ? x->vtex : q->ftex);
-  spec_init(&fsp, fs->refl, q->samp, q->ftex);
+  spec_init(&vsp, vs->refl, x ? x->vsamp : q->samp, x ? x->vtex : q->ftex, x ? x->vtexLayout : 0);
+  spec_init(&fsp, fs->refl, q->samp, q->ftex, x ? x->ftexLayout : 0);
   logv2("AIRJITD: vulkan draw %u/%u: create pipeline", q->vfn, q->ffn);
   pp = draw_pipe(q, x, vs, fs, atts, natt, zimg, &vsp, &fsp);
   logv2("AIRJITD: vulkan draw %u/%u: pipeline created", q->vfn, q->ffn);

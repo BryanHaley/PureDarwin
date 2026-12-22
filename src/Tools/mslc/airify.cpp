@@ -64,6 +64,9 @@ struct Entry {
 };
 
 static Type *lty(LLVMContext &c, const std::string &s) {
+  if (s[0] == '[')
+    return ArrayType::get(lty(c, s.substr(s.find(']') + 1)), (unsigned)atoi(s.c_str() + 1));
+
   size_t x = s.find('x');
   std::string e = x == std::string::npos ? s : s.substr(0, x);
   unsigned n = x == std::string::npos ? 0 : (unsigned)atoi(s.c_str() + x + 1);
@@ -268,12 +271,14 @@ static MDNode *output_md(LLVMContext &c, const std::string &stage, const std::ve
   else if (has(a, "viewport_array_index"))
     md.s("air.viewport_array_index");
   else if (has(a, "clip_distance"))
-    md.s("air.clip_distance");
+    md.s("air.clip_distance").s("air.clip_distance_array_size").i(lt[0] == '[' ? (unsigned)atoi(lt.c_str() + 1) : 1);
   else if (has(a, "color", &x)) {
     auto args = split(attr_arg(x), ',');
     md.s("air.render_target").i((unsigned)atoi(args[0].c_str())).i(args.size() > 1 ? (unsigned)atoi(args[1].c_str()) : 0);
   } else if (has(a, "depth", &x))
     md.s("air.depth").s("air.depth_qualifier").s("air." + attr_arg(x));
+  else if (has(a, "stencil"))
+    md.s("air.stencil");
   else if (has(a, "sample_mask"))
     md.s("air.sample_mask");
   else if (stage == "fragment")
@@ -295,7 +300,8 @@ static unsigned handle_count(const Line &p) {
 static void builtin_md(Md &md, const std::string &stage, const std::vector<std::string> &a) {
   std::string n = a.empty() ? "?" : attr_name(a[0]);
 
-  md.s("air." + n);
+  // a fragment's covered samples, which its sample_mask output has the plain name of
+  md.s(n == "sample_mask" ? "air.sample_mask_in" : "air." + n);
   if (n == "position" && stage == "fragment")
     md.s("air.center").s("air.no_perspective");
 }

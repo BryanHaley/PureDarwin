@@ -9,6 +9,7 @@
 #include "../airjitd.h"
 #include "../ir.h"
 #include "../ops.h"
+#include "../raster.h"
 #include "../runtime.h"
 #include "../texture.h"
 #include "../../air2spv/air2spv.h"
@@ -166,6 +167,8 @@ static const struct {
   { "pd_rt_quad_shuffle", (void *)&pd_quad_shuffle },
   { "pd_rt_barrier", (void *)&pd_barrier },
   { "pd_rt_lanes", (void *)&pd_lanes },
+  { "pd_rt_lane_site", (void *)&pd_lane_site },
+  { "pd_rt_lane_index", (void *)&pd_lane_index },
   { "pd_rt_read_tex_u", (void *)&pd_read_tex_u },
   { "pd_rt_write_tex_u", (void *)&pd_write_tex_u },
   { "pd_rt_sample_full", (void *)&pd_sample_full },
@@ -174,6 +177,8 @@ static const struct {
   { "pd_rt_read_tex_lu", (void *)&pd_read_tex_lu },
   { "pd_rt_write_tex_lu", (void *)&pd_write_tex_lu },
   { "pd_rt_tex_query", (void *)&pd_tex_query },
+  { "pd_rt_ms_slice", (void *)&pd_ms_slice },
+  { "pd_rt_num_samples", (void *)&pd_num_samples },
 };
 
 // a constexpr sampler's AIR state: an i64 (Xcode 13, bit 63 set) or [2 x i64] whose first word holds it
@@ -762,6 +767,8 @@ static int air_barrier(struct air_fn *a) {
   if (!strncmp(a->op, "wg.barrier", 10)) {
     a->flags |= AIR_USES_BARRIER;
     air_call(a, (void *)&pd_barrier, air_void(a), NULL, NULL, 0);
+  } else if (!strncmp(a->op, "mem_barrier", 11)) {
+    LLVMBuildFence(a->b, LLVMAtomicOrderingSequentiallyConsistent, 0, "");
   }
   return air_return(a, NULL);
 }
@@ -805,11 +812,16 @@ static int air_imageblock_write(struct air_fn *a) {
 static int air_texture_size(struct air_fn *a) {
   LLVMTypeRef i32 = air_i32(a), pts[3] = { air_ptr(a), i32, i32 };
   static const char *const queries[] = { "get_width_", "get_height_", "get_depth_", "get_num_mip_levels_",
-                                         "get_array_size_" };
+                                         "get_array_size_", "get_num_samples_" };
   unsigned what;
   LLVMValueRef args[3], r;
 
   for (what = 0; what < PD_ARRAY_LEN(queries) && strncmp(a->op, queries[what], strlen(queries[what])); what++) {
+  }
+  // how many samples the draw has
+  if (!a->np && !strncmp(a->op, "get_num_samples", 15)) {
+    air_begin(a);
+    return air_return(a, air_call(a, (void *)&pd_num_samples, i32, pts, 0, 0));
   }
   if (a->np < 1 || what == PD_ARRAY_LEN(queries))
     return AIR_SKIP;
@@ -870,6 +882,12 @@ static int air_texture_rw(struct air_fn *a) {
     args[3] = air_as_i32(a, air_param(a, k++));
   if (cube && array && k < a->np)
     args[3] = LLVMBuildAdd(a->b, LLVMBuildMul(a->b, air_as_i32(a, air_param(a, k++)), air_int(a, 6), ""), args[3], "");
+  if (strstr(ty, "_ms") && k < a->np) {
+    LLVMTypeRef ms[3] = { ptr, i32, i32 };
+
+    args[3] = air_call(a, (void *)&pd_ms_slice, i32, ms, (LLVMValueRef[]){ args[0], args[3], air_as_i32(a, air_param(a, k)) }, 3);
+    k = a->np;
+  }
   if (write && k < a->np)
     col = air_param(a, k++);
   // a buffer texture's last argument is its access, it has no levels
@@ -1203,7 +1221,8 @@ static int air_atomic(struct air_fn *a) {
   return air_return(a, LLVMGetTypeKind(a->retty) == LLVMVoidTypeKind ? NULL : r);
 }
 
-// simdgroup operations, exchanged through memory between the fibers of the group (compute.c), 32 lanes
+// simdgroup and quadgroup operations, exchanged through memory between the fibers of the group (compute.c), 32 and
+// 4 lanes
 static const struct {
   const char *name;
   unsigned op;
@@ -1228,8 +1247,15 @@ static int air_simd(struct air_fn *a) {
   LLVMValueRef args[7], in, out, v;
   unsigned i, kind;
 
+  if (strstr(a->op, "_lane_index")) {
+    air_begin(a);
+    a->flags |= AIR_USES_BARRIER;
+    args[0] = air_int(a, a->op[0] == 'q' ? 4 : 32);
+    return air_return(a, air_call(a, (void *)&pd_lane_index, i32, pts, args, 1));
+  }
   for (i = 0; i < PD_ARRAY_LEN(simd_ops); i++) {
-    if (!strncmp(a->op, simd_ops[i].name, strlen(simd_ops[i].name)))
+    // the same after simd_ and quad_
+    if (!strncmp(a->op + 5, simd_ops[i].name + 5, strlen(simd_ops[i].name + 5)))
       break;
   }
   if (i == PD_ARRAY_LEN(simd_ops) || a->np < 1)
@@ -1256,7 +1282,7 @@ static int air_simd(struct air_fn *a) {
     LLVMBuildStore(a->b, v, in);
   }
   args[0] = air_int(a, simd_ops[i].op);
-  args[1] = air_int(a, 32);
+  args[1] = air_int(a, a->op[0] == 'q' ? 4 : 32);
   args[2] = air_int(a, kind);
   args[3] = air_int(a, lane_count(vt));
   args[4] = in, args[5] = out;
@@ -1298,6 +1324,33 @@ static const air_lowering lowerings[IR_END] = {
   [IR_IB_STORE] = air_ib_store,
 };
 
+void air_lane_sites(LLVMModuleRef mod) {
+  LLVMContextRef ctx = LLVMGetModuleContext(mod);
+  LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx), fty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), &i32, 1, 0);
+  LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+  LLVMValueRef fp = 0;
+  uint32_t site = 0;
+
+  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(f); bb; bb = LLVMGetNextBasicBlock(bb)) {
+      for (LLVMValueRef in = LLVMGetFirstInstruction(bb); in; in = LLVMGetNextInstruction(in)) {
+        LLVMValueRef callee = LLVMIsACallInst(in) ? LLVMGetCalledValue(in) : 0, n;
+        size_t len = 0;
+        const char *name = callee ? LLVMGetValueName2(callee, &len) : "";
+
+        if (len < 9 || (strncmp(name, "air.simd_", 9) && strncmp(name, "air.quad_", 9)))
+          continue;
+        if (!fp)
+          fp = LLVMAddFunction(mod, "pd_rt_lane_site", fty);
+        n = LLVMConstInt(i32, ++site, 0);
+        LLVMPositionBuilderBefore(b, in);
+        LLVMBuildCall2(b, fty, fp, &n, 1, "");
+      }
+    }
+  }
+  LLVMDisposeBuilder(b);
+}
+
 int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *flags) {
   struct air_fn a = { 0 };
   LLVMTypeKind ek;
@@ -1315,8 +1368,8 @@ int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *fl
     return -2;
   a.op = a.call.name;
 
-  // lod queries and multisampled depth reads have no CPU runtime
-  if (strstr(a.op, "depth_2d_ms") || !strncmp(a.op, "calculate_", 10))
+  // lod queries have no CPU runtime
+  if (!strncmp(a.op, "calculate_", 10))
     return -2;
   lower = ir_is_math(a.call.op) ? air_math : lowerings[a.call.op];
   // the caller logs the name as having no runtime

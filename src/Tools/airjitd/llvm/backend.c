@@ -305,6 +305,9 @@ static int result_layout(struct StageInfo *si, LLVMTypeRef retty) {
     if (LLVMGetTypeKind(et) == LLVMVectorTypeKind) {
       cnt = LLVMGetVectorSize(et);
       et = LLVMGetElementType(et);
+    } else if (LLVMGetTypeKind(et) == LLVMArrayTypeKind) {
+      cnt = LLVMGetArrayLength(et);
+      et = LLVMGetElementType(et);
     }
 
     si->elemCount[i] = cnt;
@@ -359,6 +362,7 @@ static void mark_varyings(struct StageInfo *si, LLVMValueRef outputs) {
   for (o = 0; o < nout; o++) {
     LLVMValueRef f[16];
     int nf = md_ops(outs[o], f, 16), j, keep = 0;
+    unsigned skip = PD_SKIP;
 
     for (j = 0; j < nf; j++) {
       const char *sv = md_string(f[j]), *nv;
@@ -367,13 +371,21 @@ static void mark_varyings(struct StageInfo *si, LLVMValueRef outputs) {
         keep = 1;
       if (sv && !strcmp(sv, "air.position"))
         si->elemPos = (unsigned)o;
+      if (sv && !strcmp(sv, "air.point_size"))
+        skip = PD_SKIP_POINT_SIZE;
+      if (sv && !strcmp(sv, "air.clip_distance"))
+        skip = PD_SKIP_CLIP;
+      if (sv && !strcmp(sv, "air.render_target_array_index"))
+        skip = PD_SKIP_LAYER;
+      if (sv && !strcmp(sv, "air.viewport_array_index"))
+        skip = PD_SKIP_VIEWPORT;
 
       if (sv && !strcmp(sv, "air.vertex_output") && j + 1 < nf && (nv = md_string(f[j + 1])))
         si->elemVar[o] = var_hash(nv);
     }
 
-    si->elemSkip[o] = nf > 0 && !keep;
-    if (si->elemSkip[o])
+    si->elemSkip[o] = nf > 0 && !keep ? skip : 0;
+    if (si->elemSkip[o] == PD_SKIP)
       logv("AIRJITD:   output %d is not a varying, skipped", o);
   }
 }
@@ -393,6 +405,14 @@ static void mark_targets(struct StageInfo *si, LLVMValueRef outputs) {
 
       if (sv && !strcmp(sv, "air.depth")) {
         si->elemRT[o] = PD_RT_DEPTH, si->writesDepth = 1;
+        break;
+      }
+      if (sv && !strcmp(sv, "air.stencil")) {
+        si->elemRT[o] = PD_RT_STENCIL, si->writesStencil = 1;
+        break;
+      }
+      if (sv && !strcmp(sv, "air.sample_mask")) {
+        si->elemRT[o] = PD_RT_MASK, si->writesMask = 1;
         break;
       }
       if (j + 1 < nf && sv && !strcmp(sv, "air.render_target") && md_uint(f[j + 1], &v)) {
@@ -429,6 +449,10 @@ static void bind_param(struct StageInfo *si, LLVMValueRef desc, int stage_kind) 
       si->pinterp[pi] = PD_INTERP_FLAT;
     } else if (!strcmp(sv, "air.no_perspective")) {
       si->pinterp[pi] = PD_INTERP_LINEAR;
+    } else if (!strcmp(sv, "air.centroid")) {
+      si->pat[pi] = PD_AT_CENTROID;
+    } else if (!strcmp(sv, "air.sample")) {
+      si->pat[pi] = PD_AT_SAMPLE;
     } else if (!strcmp(sv, "air.address_space") && j + 1 < nf && md_uint(f[j + 1], &v) && v == 3) {
       // threadgroup memory is an air.buffer in address space 3
       si->pkind[pi] = PK_TG_MEM;
@@ -477,6 +501,8 @@ static void bind_params(struct StageInfo *si, LLVMModuleRef mod, LLVMValueRef fn
     logv("AIRJITD:   param %u kind %u location %u", i, si->pkind[i], si->ploc[i]);
     if (si->pkind[i] == PK_DEST)
       si->readsDest = 1;
+    if (si->pkind[i] == PK_DEST || si->pkind[i] == PK_SAMPLE_ID || (si->pkind[i] == PK_STAGE_IN && si->pat[i] == PD_AT_SAMPLE))
+      si->perSample = 1;
   }
 }
 
@@ -492,6 +518,8 @@ static void inline_air(LLVMModuleRef mod, LLVMValueRef f) {
 // gives every air.* declaration a body, returning the lowering flags
 static unsigned define_air(LLVMModuleRef mod) {
   unsigned flags = 0;
+
+  air_lane_sites(mod);
 
   for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
     size_t l = 0;

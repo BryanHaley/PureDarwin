@@ -115,9 +115,17 @@ struct pd_fibers {
   void *arg;
   // each fiber's thread index in its group, and the lane exchange area by thread index
   uint32_t lane[PD_FIBERS];
-  uint8_t present[PD_FIBERS];
+  // where in the code each lane waits, and the site of the lane operation about to run
+  uint32_t site[PD_FIBERS], next;
   uint8_t val[PD_FIBERS][64];
+  // threads not ended, those waiting at the barrier, and how often it has opened
+  unsigned live, waiting, opened;
 };
+
+// what a lane that has not run yet, or runs on past its last lane operation, is waiting at: nothing known
+#define PD_SITE_RUNNING 0u
+// at a threadgroup barrier or ended: behind every lane operation
+#define PD_SITE_AWAY ~0u
 
 static __thread struct pd_fibers *fibers_tls;
 
@@ -127,6 +135,9 @@ static void fiber_entry(void *p) {
 
   f->fn(f->arg, i);
   f->done[i] = 1;
+  f->site[f->lane[i]] = PD_SITE_AWAY;
+  if (--f->live && f->waiting == f->live)
+    f->waiting = 0, f->opened++;
   pd_fiber_switch(&f->sp[i], f->sched);
 }
 
@@ -139,17 +150,20 @@ int pd_fibers_run(unsigned n, void (*fn)(void *, unsigned), void *arg, const uin
   if (!f && !(f = fibers_tls = calloc(1, sizeof(*f))))
     return -1;
 
-  f->fn = fn, f->arg = arg, f->n = n;
+  f->fn = fn, f->arg = arg, f->n = f->live = n, f->waiting = 0;
+  for (i = 0; i < PD_FIBERS; i++) {
+    f->site[i] = PD_SITE_AWAY;
+  }
   for (i = 0; i < n; i++) {
     if (!f->stack[i] && !(f->stack[i] = malloc(PD_FIBER_STACK)))
       return -1;
     f->sp[i] = pd_fiber_init(f->stack[i], PD_FIBER_STACK, fiber_entry, f);
     f->done[i] = 0;
     f->lane[i] = lane && lane[i] < PD_FIBERS ? lane[i] : i;
-    f->present[i] = 0;
+    f->site[f->lane[i]] = PD_SITE_RUNNING;
   }
 
-  // round robin: every pass runs each live thread to its next barrier or its end
+  // round robin: every pass runs each live thread to where it waits next or its end
   while (left) {
     for (i = 0; i < n; i++) {
       if (f->done[i])
@@ -165,11 +179,26 @@ int pd_fibers_run(unsigned n, void (*fn)(void *, unsigned), void *arg, const uin
   return 0;
 }
 
+static void fiber_yield(struct pd_fibers *f) {
+  pd_fiber_switch(&f->sp[f->cur], f->sched);
+}
+
 void pd_barrier(void) {
   struct pd_fibers *f = fibers_tls;
+  unsigned gate, me;
 
-  if (f && f->n && !f->done[f->cur])
-    pd_fiber_switch(&f->sp[f->cur], f->sched);
+  if (!f || !f->n || f->done[f->cur])
+    return;
+  if (++f->waiting == f->live) {
+    f->waiting = 0, f->opened++;
+    return;
+  }
+  gate = f->opened, me = f->lane[f->cur];
+  f->site[me] = PD_SITE_AWAY;
+  while (gate == f->opened) {
+    fiber_yield(f);
+  }
+  f->site[me] = PD_SITE_RUNNING;
 }
 
 int pd_in_fibers(void) {
@@ -211,9 +240,33 @@ static uint64_t lane_bits(uint32_t kind, const uint8_t *p) {
   return v;
 }
 
+// waits until the lanes of this one's group that are in the same lane operation have all reached it: every lane of
+// the group waits somewhere, and none at an earlier place in the code, which could still lead here
+static void meet_lanes(struct pd_fibers *f, unsigned me, unsigned width, uint32_t site) {
+  unsigned base = me & ~(width - 1), k;
+
+  f->site[me] = site;
+  do {
+    fiber_yield(f);
+    for (k = base; k < base + width && k < PD_FIBERS && f->site[k] != PD_SITE_RUNNING && f->site[k] >= site; k++) {
+    }
+  } while (k < base + width && k < PD_FIBERS);
+}
+
+void pd_lane_site(uint32_t site) {
+  if (fibers_tls)
+    fibers_tls->next = site;
+}
+
+uint32_t pd_lane_index(uint32_t width) {
+  struct pd_fibers *f = fibers_tls;
+
+  return f && f->n ? f->lane[f->cur] & (width - 1) : width == 4 ? thread_state()->quad.lane : 0;
+}
+
 void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const void *in, void *out, uint32_t arg) {
   struct pd_fibers *f = fibers_tls;
-  unsigned eb = lane_bytes(kind), size = eb * (count ? count : 1), me, base, k, c, src;
+  unsigned eb = lane_bytes(kind), size = eb * (count ? count : 1), me, base, k, c, src, site;
   int isint = kind != PD_LANES_F32 && kind != PD_LANES_F16;
 
   if (size > 64)
@@ -225,10 +278,9 @@ void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const 
     return;
   }
 
-  me = f->lane[f->cur];
+  me = f->lane[f->cur], site = f->next;
   memcpy(f->val[me], in, size);
-  f->present[me] = 1;
-  pd_barrier();
+  meet_lanes(f, me, width, site);
 
   base = me & ~(width - 1);
   switch (op) {
@@ -240,11 +292,11 @@ void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const 
     src = op == PD_LANES_INDEX ? base + (arg & (width - 1)) : op == PD_LANES_XOR ? me ^ (arg & (width - 1))
           : op == PD_LANES_UP ? me - arg : op == PD_LANES_DOWN ? me + arg : base;
     if (op == PD_LANES_FIRST) {
-      for (src = base; src < base + width && src < PD_FIBERS && !f->present[src]; src++) {
+      for (src = base; src < base + width && src < PD_FIBERS && f->site[src] != site; src++) {
       }
     }
     // a lane outside the group (up/down past an edge) keeps its own value
-    if (src < base || src >= base + width || src >= PD_FIBERS || !f->present[src])
+    if (src < base || src >= base + width || src >= PD_FIBERS || f->site[src] != site)
       src = me;
     memcpy(out, f->val[src], size);
     break;
@@ -259,7 +311,7 @@ void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const 
         const uint8_t *p = f->val[k] + c * eb;
         double v;
 
-        if (!f->present[k])
+        if (f->site[k] != site)
           continue;
         if ((op == PD_LANES_PREFIX_EX_SUM || op == PD_LANES_PREFIX_EX_PRODUCT) && k == me)
           break;
@@ -293,8 +345,9 @@ void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const 
     }
   }
 
-  pd_barrier();
-  f->present[me] = 0;
+  // the other lanes still read this one's value in this pass
+  fiber_yield(f);
+  f->site[me] = PD_SITE_RUNNING;
 }
 
 void pd_deriv_flip(int x, int y) {

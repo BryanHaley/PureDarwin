@@ -41,6 +41,13 @@ static const struct {
   { "air.vertex_input", PK_VERTEX_INPUT },
   { "air.base_instance", PK_BASE_INSTANCE },
   { "air.base_vertex", PK_BASE_VERTEX },
+  { "air.sample_id", PK_SAMPLE_ID },
+  { "air.sample_mask", PK_SAMPLE_MASK },
+  { "air.sample_mask_in", PK_SAMPLE_MASK },
+  { "air.render_target_array_index", PK_LAYER },
+  { "air.viewport_array_index", PK_VIEWPORT },
+  { "air.point_coord", PK_POINT_COORD },
+  { "air.primitive_id", PK_PRIMITIVE_ID },
 };
 
 struct StageInfo *pd_stage(uint32_t id) {
@@ -78,7 +85,7 @@ unsigned pd_param_kind(const char *attr, int stage_kind) {
   return PK_NONE;
 }
 
-static unsigned unpack_elem(const struct StageInfo *si, unsigned i, const uint8_t *out, float *vals) {
+unsigned pd_unpack_elem(const struct StageInfo *si, unsigned i, const uint8_t *out, float *vals) {
   unsigned k, n = 0;
 
   for (k = 0; k < si->elemCount[i]; k++) {
@@ -112,11 +119,11 @@ unsigned unpack_result(const struct StageInfo *si, const uint8_t *out, float *va
     at += si->elemBytes[i];
   }
   if (si->elemPos < si->nelems && !si->elemSkip[si->elemPos])
-    n += unpack_elem(si, si->elemPos, out + off[si->elemPos], vals + n);
+    n += pd_unpack_elem(si, si->elemPos, out + off[si->elemPos], vals + n);
   for (i = 0; i < si->nelems && i < PD_MAX_RESULTS; i++) {
     if (i == si->elemPos || si->elemSkip[i])
       continue;
-    n += unpack_elem(si, i, out + off[i], vals + n);
+    n += pd_unpack_elem(si, i, out + off[i], vals + n);
   }
   return n;
 }

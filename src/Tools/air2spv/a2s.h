@@ -123,6 +123,9 @@ struct a2s {
   // kernels using quads: the local and global position and quad lane in quad-major thread order
   uint32_t qlocal, qglobal, qlane, quad_mem;
   // kernels: the physical workgroup size and the logical (Metal) group position, group, groups, index
+  // and the parameters that differ between the threads of a group
+  LLVMValueRef thread_args[16];
+  int nthread_args;
   uint32_t wg_phys, lpos, lgroup, lgroups, lindex, lsize;
   // explicit imageblock width (spec 5) as used, computed once
   uint32_t ib_spec, ib_w;

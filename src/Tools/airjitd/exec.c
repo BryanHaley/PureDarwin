@@ -54,6 +54,20 @@ static uint32_t tex_span(const struct PDDrawTex *t, const struct PDTexLayout *l)
   return end * (l->slices ? l->slices : 1);
 }
 
+// the bytes attachment k (PD_DRAW_RTS: depth) spans with its layers and samples
+static uint32_t attachment_span(const struct PDDrawExt *x, unsigned k, const struct PDDrawTex *t) {
+  uint32_t end = t->bpr * t->h;
+
+  if (pd_draw_ext_full(x))
+    end += (pd_draw_samples(x) - 1) * x->sampleBytes[k] + (x->layers > 1 ? x->layers - 1 : 0) * x->layerBytes[k];
+  return end;
+}
+
+static uint32_t stencil_span(const struct PDDrawExt *x) {
+  return x->stencilTex.bpr * x->stencilTex.h + (pd_draw_samples(x) - 1) * x->stencilSampleBytes +
+         (x->layers > 1 ? x->layers - 1 : 0) * x->stencilLayerBytes;
+}
+
 static void dirty_tex(const struct PDDrawTex *t, const struct PDTexLayout *l) {
   if (t->w)
     pd_vk_dirty(t->off, tex_span(t, l));
@@ -97,13 +111,20 @@ static void before_cpu_draw(const struct PDDrawRequest *r) {
     if (bytes <= UINT32_MAX)
       pd_vk_sync(r->indexOff, (uint32_t)bytes);
   }
-  pd_vk_sync(target.off, tex_span(&target, 0));
+  pd_vk_sync(target.off, attachment_span(x, 0, &target));
   sync_textures(r->ftex, x ? x->ftexLayout : 0, PD_DRAW_TEXS);
-  for (unsigned i = 1; i < 4; i++)
-    sync_textures(&r->rt[i], 0, 1);
+  for (unsigned i = 1; i < PD_DRAW_RTS; i++) {
+    if (r->rt[i].w)
+      pd_vk_sync(r->rt[i].off, attachment_span(x, i, &r->rt[i]));
+  }
   if (x) {
     sync_textures(x->vtex, x->vtexLayout, PD_DRAW_TEXS);
-    sync_textures(&x->depth, 0, 1);
+    if (x->depth.w)
+      pd_vk_sync(x->depth.off, attachment_span(x, PD_DRAW_RTS, &x->depth));
+    if (pd_draw_ext_full(x) && x->stencilTex.w)
+      pd_vk_sync(x->stencilTex.off, stencil_span(x));
+    if (pd_draw_ext_full(x) && x->visibility)
+      pd_vk_sync(x->visibilityOff, 8);
   }
 }
 
@@ -136,12 +157,17 @@ static void after_cpu_draw(const struct PDDrawRequest *r) {
     modified_buffers(x->vbufHigh, PD_DRAW_HIGH_BUFS);
     modified_buffers(x->fbufHigh, PD_DRAW_HIGH_BUFS);
   }
-  dirty_tex(&t, 0);
-  for (unsigned k = 1; k < 4; k++) {
-    dirty_tex(&r->rt[k], 0);
+  pd_vk_dirty(t.off, attachment_span(x, 0, &t));
+  for (unsigned k = 1; k < PD_DRAW_RTS; k++) {
+    if (r->rt[k].w)
+      pd_vk_dirty(r->rt[k].off, attachment_span(x, k, &r->rt[k]));
   }
   if (x && x->depth.w)
-    dirty_tex(&x->depth, 0);
+    pd_vk_dirty(x->depth.off, attachment_span(x, PD_DRAW_RTS, &x->depth));
+  if (pd_draw_ext_full(x) && x->stencilTex.w)
+    pd_vk_dirty(x->stencilTex.off, stencil_span(x));
+  if (pd_draw_ext_full(x) && x->visibility)
+    pd_vk_modified(x->visibilityOff, 8);
 }
 
 static void after_cpu_compute(const struct PDDrawBuffer *buf, const struct PDDrawTex *tex, const struct PDComputeExt *x,

@@ -18,6 +18,8 @@
 #define PD_METAL_BUFS 32
 #define PD_DRAW_HIGH_BUFS (PD_METAL_BUFS - PD_DRAW_BUFS)
 #define PD_DRAW_TEXS 16
+#define PD_DRAW_RTS 4
+#define PD_DRAW_VIEWPORTS 16
 #define PD_CS_BUFS 31
 // the slot mslc's functions read generated inputs from: a tessellated vertex's position in its patch and patch id,
 // or a kernel's stage_in attributes
@@ -82,10 +84,13 @@ struct PDTexLevel {
 };
 
 struct PDTexLayout {
-  // type: MTLTextureType (2 2D, 3 2D array, 5 cube, 6 cube array, 7 3D), flags PD_TEXLAYOUT_SET
+  // type: MTLTextureType (2 2D, 3 2D array, 5 cube, 6 cube array, 7 3D), flags PD_TEXLAYOUT_SET. With samples over 1
+  // it is a 2D array whose slices are layer 0's samples, then layer 1's
   uint8_t type, levels, samples, flags;
   // array length (times 6 for cubes), or a 3D texture's depth
-  uint32_t slices, sliceBytes, pad;
+  uint32_t slices, sliceBytes;
+  // what a shader reads as red, green, blue and alpha: an MTLTextureSwizzle a byte, 0 for the texture's own
+  uint32_t swizzle;
   struct PDTexLevel level[PD_TEX_LEVELS];
 };
 
@@ -118,7 +123,7 @@ struct PDVertexLayout {
 #define PD_RASTER_LINES 0x8u
 #define PD_RASTER_CLAMP 0x10u
 #define PD_RASTER_SCISSOR 0x20u
-// no colour attachment: the draw writes depth and stencil only, tw/th (and the target fields) are the depth's
+// no colour attachment 0, tw and th are the pass's size
 #define PD_RASTER_NOCOLOR 0x40u
 #define PD_RASTER_SET 0x80000000u
 struct PDDrawExt {
@@ -143,7 +148,23 @@ struct PDDrawExt {
   struct PDTexLayout ftexLayout[PD_DRAW_TEXS], vtexLayout[PD_DRAW_TEXS];
   // slots 16 through 30 follow the original extension without moving the kernel's fields
   struct PDDrawBuffer vbufHigh[PD_DRAW_HIGH_BUFS], fbufHigh[PD_DRAW_HIGH_BUFS];
+  // samples per pixel, 0 or 1 for one. Sample s of colour attachment k is s * sampleBytes[k] after its first one, and
+  // the depth attachment's is sampleBytes[4]
+  uint32_t samples, alpha, sampleBytes[PD_DRAW_RTS + 1];
+  // layered passes: how many layers, 0 or 1 for one, and each attachment's distance between them
+  uint32_t layers, layerBytes[PD_DRAW_RTS + 1];
+  // MTLVisibilityResultMode, and where the 64-bit count is
+  uint32_t visibility, visibilityOff;
+  // viewports and scissors after the first, which stay in the request's own fields
+  uint32_t nviewports, nscissors;
+  double viewports[PD_DRAW_VIEWPORTS - 1][6];
+  uint32_t scissors[PD_DRAW_VIEWPORTS - 1][4];
+  // a stencil attachment in a texture of its own, w 0 when depth holds the stencil too
+  struct PDDrawTex stencilTex;
+  uint32_t stencilSampleBytes, stencilLayerBytes;
 };
+#define PD_ALPHA_COVERAGE 1u
+#define PD_ALPHA_ONE 2u
 
 // compute and tile requests: their textures' layouts
 struct PDComputeExt {
@@ -187,11 +208,20 @@ struct PDComputeRequest {
 // a request's extension when the sender filled it in
 static inline const struct PDDrawExt *pd_draw_ext(const struct PDDrawRequest *r) {
   return r->ext.magic == PD_EXT_MAGIC &&
-      (r->ext.size == offsetof(struct PDDrawExt, vbufHigh) || r->ext.size == sizeof(struct PDDrawExt)) ? &r->ext : 0;
+      (r->ext.size == offsetof(struct PDDrawExt, vbufHigh) || r->ext.size == offsetof(struct PDDrawExt, samples) ||
+       r->ext.size == sizeof(struct PDDrawExt)) ? &r->ext : 0;
 }
 
 static inline const struct PDDrawBuffer *pd_draw_high_buffers(const struct PDDrawExt *x, int vertex) {
-  return x && x->size == sizeof(*x) ? (vertex ? x->vbufHigh : x->fbufHigh) : 0;
+  return x && x->size >= offsetof(struct PDDrawExt, samples) ? (vertex ? x->vbufHigh : x->fbufHigh) : 0;
+}
+
+static inline int pd_draw_ext_full(const struct PDDrawExt *x) {
+  return x && x->size == sizeof(*x);
+}
+
+static inline unsigned pd_draw_samples(const struct PDDrawExt *x) {
+  return pd_draw_ext_full(x) && x->samples > 1 ? x->samples : 1;
 }
 
 static inline const struct PDComputeExt *pd_compute_ext(const struct PDComputeExt *x) {

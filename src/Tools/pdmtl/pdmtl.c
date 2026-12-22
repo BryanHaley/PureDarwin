@@ -1084,6 +1084,54 @@ void pdmtl_fill_depth(const struct PDDrawTex *t, float depth, unsigned stencil, 
   pdmtl_dirty(t->off, t->bpr * t->h);
 }
 
+// the sample a depth filter takes
+static unsigned depth_sample(unsigned fmt, const uint8_t *px, unsigned samples, uint32_t apart, int filter) {
+  unsigned best = 0, s;
+
+  for (s = 1; filter && s < samples; s++) {
+    float a = pd_depth_load(fmt, px + (size_t)s * apart), b = pd_depth_load(fmt, px + (size_t)best * apart);
+
+    if (filter == 1 ? a < b : a > b)
+      best = s;
+  }
+  return best;
+}
+
+void pdmtl_resolve(const struct PDDrawTex *src, unsigned samples, uint32_t sampleBytes, const struct PDDrawTex *dst, int how) {
+  uint32_t w = src->w < dst->w ? src->w : dst->w, h = src->h < dst->h ? src->h : dst->h, x, y;
+  unsigned bpp = tex_bpp(src->fmt), s, c;
+
+  pdmtl_sync(src->off, (samples - 1) * sampleBytes + src->bpr * src->h);
+  pdmtl_sync(dst->off, dst->bpr * dst->h);
+  for (y = 0; y < h; y++) {
+    for (x = 0; x < w; x++) {
+      const uint8_t *from = arena + src->off + (size_t)y * src->bpr + (size_t)x * bpp;
+      uint8_t *to = arena + dst->off + (size_t)y * dst->bpr + (size_t)x * bpp;
+
+      if (how >= PDMTL_RESOLVE_STENCIL) {
+        from += (size_t)depth_sample(src->fmt, from, samples, sampleBytes, how - PDMTL_RESOLVE_STENCIL) * sampleBytes;
+        pd_stencil_store(dst->fmt, to, pd_stencil_load(src->fmt, from));
+      } else if (how >= PDMTL_RESOLVE_DEPTH) {
+        from += (size_t)depth_sample(src->fmt, from, samples, sampleBytes, how - PDMTL_RESOLVE_DEPTH) * sampleBytes;
+        pd_depth_store(dst->fmt, to, pd_depth_load(src->fmt, from));
+      } else if (samples == 1 || pd_fmt_is_int(src->fmt)) {
+        memcpy(to, from, bpp);
+      } else {
+        float sum[4] = { 0 }, v[4];
+
+        for (s = 0; s < samples; s++) {
+          pd_texel_load(src->fmt, from + (size_t)s * sampleBytes, v);
+          for (c = 0; c < 4; c++) {
+            sum[c] += v[c] / (float)samples;
+          }
+        }
+        pd_texel_store(dst->fmt, to, sum);
+      }
+    }
+  }
+  pdmtl_dirty(dst->off, dst->bpr * dst->h);
+}
+
 // level k of slice s (a 3D texture's z) of a texture with a layout
 static uint8_t *level_at(const struct PDDrawTex *t, const struct PDTexLayout *l, unsigned k, unsigned s, uint32_t *bpr) {
   uint32_t h = t->h >> k ? t->h >> k : 1;

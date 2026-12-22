@@ -1,0 +1,28 @@
+--- a/src/Metal/MTLRenderCommandEncoder.mm
++++ b/src/Metal/MTLRenderCommandEncoder.mm
+@@ -368,8 +368,10 @@
+ 	std::map<size_t, Indium::RenderPassColorAttachmentDescriptor> tmp2(tmp1.begin(), tmp1.end());
+ 	std::vector<Indium::RenderPassColorAttachmentDescriptor> result;
+ 
++	// an index left out keeps its place
+ 	for (const auto& [key, value]: tmp2) {
+-		result.push_back(value);
++		result.resize(key + 1);
++		result[key] = value;
+ 	}
+ 
+ 	return result;
+--- a/src/Metal/MTLRenderPipeline.mm
++++ b/src/Metal/MTLRenderPipeline.mm
+@@ -407,8 +407,10 @@
+ 	std::map<size_t, Indium::RenderPipelineColorAttachmentDescriptor> tmp2(tmp1.begin(), tmp1.end());
+ 	std::vector<Indium::RenderPipelineColorAttachmentDescriptor> result;
+ 
++	// an index left out keeps its place
+ 	for (const auto& [key, value]: tmp2) {
+-		result.push_back(value);
++		result.resize(key + 1);
++		result[key] = value;
+ 	}
+ 
+ 	return result;

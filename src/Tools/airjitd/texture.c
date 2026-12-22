@@ -42,7 +42,7 @@ unsigned tex_bpp(unsigned fmt) {
     [PD_FMT_R8UI] = 1,      [PD_FMT_RG8UI] = 2,     [PD_FMT_RGBA32UI] = 16, [PD_FMT_R8I] = 1,
     [PD_FMT_RG8I] = 2,      [PD_FMT_RGBA8I] = 4,    [PD_FMT_R16I] = 2,     [PD_FMT_RG16I] = 4,
     [PD_FMT_RGBA16I] = 8,   [PD_FMT_R32I] = 4,      [PD_FMT_RG32I] = 8,    [PD_FMT_RGBA32I] = 16,
-    [PD_FMT_ASTC_4X4] = 16, [PD_FMT_ASTC_4X4_SRGB] = 16,
+    [PD_FMT_ASTC_4X4] = 16, [PD_FMT_ASTC_4X4_SRGB] = 16, [PD_FMT_X32_S8] = 8,
   };
 
   return fmt < PD_FMT_COUNT ? bpp[fmt] : 4;
@@ -270,6 +270,9 @@ void pd_texel_load(unsigned fmt, const uint8_t *px, float out[4]) {
   case PD_FMT_DEPTH24_S8:
     out[0] = pd_depth_load(fmt, px), out[1] = out[2] = 0, out[3] = 1;
     break;
+  case PD_FMT_X32_S8:
+    out[0] = px[4], out[1] = out[2] = 0, out[3] = 1;
+    break;
   case PD_FMT_STENCIL8:
     out[0] = px[0], out[1] = out[2] = 0, out[3] = 1;
     break;
@@ -413,7 +416,7 @@ void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]) {
 
 // integer formats take no blending
 int pd_fmt_is_int(unsigned fmt) {
-  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || (fmt >= PD_FMT_R8UI && fmt <= PD_FMT_RGBA32I) || fmt == PD_FMT_STENCIL8;
+  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || (fmt >= PD_FMT_R8UI && fmt <= PD_FMT_RGBA32I) || fmt == PD_FMT_STENCIL8 || fmt == PD_FMT_X32_S8;
 }
 
 int pd_fmt_is_compressed(unsigned fmt) {
@@ -576,7 +579,7 @@ void pd_tex_bind(struct PDTex *t, uint8_t *base, const struct PDDrawTex *desc) {
   t->data = desc->w ? base + desc->off : 0;
   t->w = desc->w, t->h = desc->h;
   t->bpr = desc->bpr, t->fmt = desc->fmt;
-  t->type = t->levels = t->slices = t->depth = t->sliceBytes = 0;
+  t->type = t->levels = t->slices = t->depth = t->sliceBytes = t->samples = t->swizzle = 0;
 }
 
 void pd_tex_bind_layout(struct PDTex *t, uint8_t *base, const struct PDDrawTex *desc, const struct PDTexLayout *l) {
@@ -587,7 +590,7 @@ void pd_tex_bind_layout(struct PDTex *t, uint8_t *base, const struct PDDrawTex *
   t->levels = l->levels ? (l->levels < PD_TEX_LEVELS ? l->levels : PD_TEX_LEVELS) : 1;
   t->slices = t->type == PD_TEXTYPE_3D ? 1 : l->slices ? l->slices : 1;
   t->depth = t->type == PD_TEXTYPE_3D ? (l->slices ? l->slices : 1) : 1;
-  t->sliceBytes = l->sliceBytes;
+  t->sliceBytes = l->sliceBytes, t->samples = l->samples, t->swizzle = l->swizzle;
   memcpy(t->level, l->level, sizeof(t->level));
   t->level[0].off = 0, t->level[0].bpr = desc->bpr;
 }
@@ -946,6 +949,23 @@ static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, uns
   apply_op(op, out);
 }
 
+// a texture view's swizzle on four lanes, as floats or as integers
+static void swizzle(const struct PDTex *t, int bits, void *out) {
+  uint32_t v[4], one = 1;
+  float f1 = 1;
+  unsigned c, w;
+
+  if (!t || !t->swizzle)
+    return;
+  if (!bits)
+    memcpy(&one, &f1, 4);
+  memcpy(v, out, 16);
+  for (c = 0; c < 4; c++) {
+    w = t->swizzle >> (8 * c) & 0xff;
+    memcpy((uint8_t *)out + 4 * c, w == 0 ? &(uint32_t){ 0 } : w == 1 ? &one : &v[(w - 2) & 3], 4);
+  }
+}
+
 static int ifloor(float f) {
   return (int)floorf(f);
 }
@@ -1039,7 +1059,7 @@ static float footprint_lod(const struct PDTex *t, const float *dx, const float *
   return r > 0 ? 0.5f * log2f(r) : -64;
 }
 
-void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
+static void sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
                     uint32_t mode, float lod, const float *g, float ref, float *out) {
   static const int32_t zo[3];
   uint32_t fl = smp && smp->magic == PD_SAMPLER_MAGIC ? smp->flags : 0;
@@ -1160,6 +1180,28 @@ void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const fl
   }
 }
 
+void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
+                    uint32_t mode, float lod, const float *g, float ref, float *out) {
+  if (t && t->swizzle && (mode & PD_LOD_GATHER) && !(mode & PD_LOD_COMPARE)) {
+    // a gather takes one component of four texels: the swizzle picks which
+    unsigned w = t->swizzle >> (8 * ((mode >> PD_LOD_COMP_SHIFT) & 3)) & 0xff;
+
+    if (w < 2) {
+      for (unsigned i = 0; i < 4; i++) {
+        if (mode & PD_LOD_INT)
+          memcpy(&out[i], &w, 4);
+        else
+          out[i] = (float)w;
+      }
+      return;
+    }
+    mode = (mode & ~(3u << PD_LOD_COMP_SHIFT)) | (w - 2) << PD_LOD_COMP_SHIFT;
+  }
+  sample_full(t, smp, c, slice, o, mode, lod, g, ref, out);
+  if (!(mode & (PD_LOD_GATHER | PD_LOD_COMPARE)))
+    swizzle(t, (mode & PD_LOD_INT) != 0, out);
+}
+
 void pd_read_tex_l(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, uint32_t lod, float *out) {
   uint32_t w, h, bpr;
   const uint8_t *p = tex_at(t, lod, s, &w, &h, &bpr);
@@ -1169,6 +1211,7 @@ void pd_read_tex_l(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, ui
     return;
   }
   pd_texel_load(t->fmt, p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt), out);
+  swizzle(t, 0, out);
 }
 
 void pd_write_tex_l(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, uint32_t lod, const float *in) {
@@ -1190,6 +1233,7 @@ void pd_read_tex_lu(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, u
     return;
   at = *t, at.data = p, at.w = w, at.h = h, at.bpr = bpr;
   pd_read_tex_u(&at, x, y, out);
+  swizzle(t, 1, out);
 }
 
 void pd_write_tex_lu(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, uint32_t lod, const uint32_t *in) {
@@ -1217,6 +1261,13 @@ uint32_t pd_tex_query(const struct PDTex *t, uint32_t what, uint32_t lod) {
   case 1: return lvl_dim(t->h, lod);
   case 2: return t->type == PD_TEXTYPE_3D ? lvl_dim(t->depth, lod) : 1;
   case 3: return tex_nlevels(t);
-  default: return t->slices ? (cube ? t->slices / 6 : t->slices) : 1;
+  case 4: return t->slices ? (cube ? t->slices / 6 : t->slices) / (t->samples ? t->samples : 1) : 1;
+  default: return t->samples ? t->samples : 1;
   }
+}
+
+uint32_t pd_ms_slice(const struct PDTex *t, uint32_t layer, uint32_t sample) {
+  uint32_t n = t && t->samples ? t->samples : 1;
+
+  return sample < n ? layer * n + sample : UINT32_MAX;
 }

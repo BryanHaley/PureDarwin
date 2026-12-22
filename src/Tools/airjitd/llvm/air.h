@@ -20,6 +20,9 @@
 // replaces constexpr sampler globals with PDSamplers carrying their decoded flags
 void air_const_samplers(LLVMModuleRef mod);
 
+// tells the runtime where each lane operation is, before air_lower gives them bodies
+void air_lane_sites(LLVMModuleRef mod);
+
 // gives the air.* declaration fn a body, 0 on success, negative when no lowering fits
 int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *flags);
 

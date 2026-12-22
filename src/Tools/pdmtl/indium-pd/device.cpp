@@ -10,6 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <indium/indium.private.hpp>
 
@@ -199,7 +204,7 @@ namespace IndiumPD {
 		{ Indium::PixelFormat::RG16Unorm, 22, 4 },       { Indium::PixelFormat::RGBA16Unorm, 23, 8 },
 		{ Indium::PixelFormat::Depth32Float, 24, 4 },    { Indium::PixelFormat::Depth16Unorm, 25, 2 },
 		{ Indium::PixelFormat::Depth32Float_Stencil8, 26, 8 }, { Indium::PixelFormat::Depth24Unorm_Stencil8, 27, 4 },
-		{ Indium::PixelFormat::Stencil8, 28, 1 },
+		{ Indium::PixelFormat::Stencil8, 28, 1 },       { Indium::PixelFormat::X32_Stencil8, 57, 8 },
 		// block compressed: bytes per 4x4 block
 		{ Indium::PixelFormat::BC1_RGBA, 29, 8 },        { Indium::PixelFormat::BC1_RGBA_sRGB, 30, 8 },
 		{ Indium::PixelFormat::BC2_RGBA, 31, 16 },       { Indium::PixelFormat::BC2_RGBA_sRGB, 32, 16 },
@@ -259,8 +264,8 @@ namespace IndiumPD {
 		pdmtl_modified(_off, (uint32_t)length);
 	}
 
-	Buffer::Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing):
-		_device(device), _length(length), _off(off), _owned(false), _backing(std::move(backing)) {}
+	Buffer::Buffer(std::shared_ptr<Device> device, size_t length, uint32_t off, std::shared_ptr<void> backing, void *host):
+		_device(device), _length(length), _off(off), _owned(false), _host(host), _backing(std::move(backing)) {}
 
 	Buffer::~Buffer() {
 		if (_managed)
@@ -280,7 +285,7 @@ namespace IndiumPD {
 	}
 
 	void *Buffer::contents() {
-		return pdmtl_arena() + _off;
+		return _host ? _host : pdmtl_arena() + _off;
 	}
 
 	static size_t mipDim(size_t n, size_t k) {
@@ -303,6 +308,8 @@ namespace IndiumPD {
 		}
 		if (!_slices)
 			_slices = 1;
+		if (desc.textureType == Indium::TextureType::e2DMultisample || desc.textureType == Indium::TextureType::e2DMultisampleArray)
+			_samples = desc.sampleCount ? desc.sampleCount : 1;
 		for (size_t k = 0; k < _levels; k++) {
 			_levelOff[k] = (uint32_t)off;
 			off += formatRowBytes(desc.pixelFormat, mipDim(desc.width, k)) * formatRows(desc.pixelFormat, mipDim(desc.height, k)) *
@@ -311,7 +318,7 @@ namespace IndiumPD {
 		}
 		_sliceBytes = three ? 0 : (off + 255) & ~(size_t)255;
 		_bpr = formatRowBytes(desc.pixelFormat, desc.width);
-		return three ? off : _sliceBytes * _slices;
+		return three ? off : _sliceBytes * _slices * _samples;
 	}
 
 	size_t Texture::storageSize(const Indium::TextureDescriptor &desc) {
@@ -364,7 +371,7 @@ namespace IndiumPD {
 		return pdmtl_arena() + _off;
 	}
 
-	// multisample textures hold one sample here: drawn into like a 2D texture and resolved by copying
+	// a multisample texture's samples are slices next to each other
 	static Indium::TextureType storageType(Indium::TextureType ty) {
 		if (ty == Indium::TextureType::e2DMultisample)
 			return Indium::TextureType::e2D;
@@ -406,14 +413,21 @@ namespace IndiumPD {
 
 	void Texture::layout(struct PDTexLayout *l) const {
 		memset(l, 0, sizeof(*l));
+		auto &w = _desc.swizzle;
+		uint32_t swizzle = (uint32_t)w.red | (uint32_t)w.green << 8 | (uint32_t)w.blue << 16 | (uint32_t)w.alpha << 24;
+
+		if (swizzle == 0x05040302)
+			swizzle = 0;
 		// a plain 2D texture with one level needs none, as with the kext
-		if (_drawable || (storageType(_desc.textureType) == Indium::TextureType::e2D && _levels <= 1))
+		if (_drawable || (storageType(_desc.textureType) == Indium::TextureType::e2D && _levels <= 1 && _samples == 1 && !swizzle))
 			return;
 		// a texture buffer or a 1D texture is a single row, bound like a plain 2D texture
 		if (_desc.textureType == Indium::TextureType::eTextureBuffer || _desc.textureType == Indium::TextureType::e1D)
 			return;
-		l->flags = PD_TEXLAYOUT_SET;
-		l->type = (uint8_t)storageType(_desc.textureType), l->levels = (uint8_t)_levels, l->slices = (uint32_t)_slices;
+		l->flags = PD_TEXLAYOUT_SET, l->swizzle = swizzle;
+		l->type = (uint8_t)storageType(_desc.textureType), l->levels = (uint8_t)_levels, l->slices = (uint32_t)(_slices * _samples);
+		if (_samples > 1)
+			l->type = (uint8_t)Indium::TextureType::e2DArray, l->samples = (uint32_t)_samples;
 		l->sliceBytes = (uint32_t)_sliceBytes;
 		for (size_t k = 0; k < _levels; k++) {
 			l->level[k].off = _levelOff[k], l->level[k].bpr = (uint32_t)levelBytesPerRow(k);
@@ -424,10 +438,24 @@ namespace IndiumPD {
 		return level ? formatRowBytes(_desc.pixelFormat, mipDim(_desc.width, level)) : _bpr;
 	}
 
-	uint8_t *Texture::levelBytes(size_t level, size_t slice) const {
+	size_t Texture::slices(size_t level) const {
+		return _desc.textureType == Indium::TextureType::e3D ? mipDim(_slices, level) : _slices;
+	}
+
+	bool Texture::describe(size_t level, size_t slice, struct PDDrawTex *t, uint32_t *sampleBytes, uint32_t *layerBytes) const {
+		if (level >= _levels || slice >= slices(level) || !describe(t))
+			return false;
+		t->off = (uint32_t)(levelBytes(level, slice) - pdmtl_arena());
+		t->w = (uint32_t)mipDim(_desc.width, level), t->h = (uint32_t)mipDim(_desc.height, level);
+		t->bpr = (uint32_t)levelBytesPerRow(level);
+		*sampleBytes = (uint32_t)_sliceBytes, *layerBytes = (uint32_t)(levelBytes(level, 1) - levelBytes(level, 0));
+		return true;
+	}
+
+	uint8_t *Texture::levelBytes(size_t level, size_t slice, size_t sample) const {
 		if (_desc.textureType == Indium::TextureType::e3D)
 			return bytes() + _levelOff[level] + slice * levelBytesPerRow(level) * formatRows(_desc.pixelFormat, mipDim(_desc.height, level));
-		return bytes() + slice * _sliceBytes + _levelOff[level];
+		return bytes() + (slice * _samples + sample) * _sliceBytes + _levelOff[level];
 	}
 
 	Texture::Texture(std::shared_ptr<Texture> parent, Indium::PixelFormat format, Indium::TextureType type, size_t level0,
@@ -436,9 +464,9 @@ namespace IndiumPD {
 		_desc.pixelFormat = format, _desc.textureType = type, _desc.swizzle = swizzle;
 		_desc.width = mipDim(parent->_desc.width, level0), _desc.height = mipDim(parent->_desc.height, level0);
 		_desc.mipmapLevelCount = levelCount;
-		_levels = levelCount, _slices = sliceCount, _sliceBytes = parent->_sliceBytes;
+		_levels = levelCount, _slices = sliceCount, _samples = parent->_samples, _sliceBytes = parent->_sliceBytes;
 		switch (type) {
-		case Indium::TextureType::e2DArray: _desc.arrayLength = sliceCount; break;
+		case Indium::TextureType::e2DArray: case Indium::TextureType::e2DMultisampleArray: _desc.arrayLength = sliceCount; break;
 		case Indium::TextureType::eCubeArray: _desc.arrayLength = sliceCount / 6; break;
 		case Indium::TextureType::e3D:
 			// from level0 on, a 3D level's depth is its slices
@@ -447,7 +475,7 @@ namespace IndiumPD {
 		default: _desc.arrayLength = 1; break;
 		}
 		// level0 of slice0 is where the view starts, its other levels sit at the same distances as in the parent
-		_off = parent->_off + (uint32_t)(slice0 * parent->_sliceBytes) + parent->_levelOff[level0];
+		_off = parent->_off + (uint32_t)(slice0 * _samples * parent->_sliceBytes) + parent->_levelOff[level0];
 		for (size_t k = 0; k < levelCount; k++)
 			_levelOff[k] = parent->_levelOff[level0 + k] - parent->_levelOff[level0];
 		_bpr = parent->levelBytesPerRow(level0);
@@ -893,6 +921,90 @@ namespace IndiumPD {
 		auto r = std::static_pointer_cast<ArenaRange>(range);
 
 		return std::make_shared<Buffer>(std::dynamic_pointer_cast<Device>(device), length, r->off + (uint32_t)offset, range);
+	}
+
+	// the caller's pages, shared with an arena range: both are mapped from one shared memory object
+	struct HostPages {
+		static constexpr size_t page = 16384;
+		static std::mutex mu;
+		static std::map<uint8_t *, std::weak_ptr<HostPages>> live;
+		uint8_t *host;
+		size_t size;
+		uint32_t raw, off;
+		bool shared = false;
+
+		HostPages(uint8_t *p, size_t n): host(p), size(n), raw(heap.alloc(n + page)) {
+			uint8_t *at = (uint8_t *)(((uintptr_t)pdmtl_arena() + raw + page - 1) & ~(uintptr_t)(page - 1));
+			char name[32];
+
+			off = (uint32_t)(at - pdmtl_arena());
+			snprintf(name, sizeof(name), "/pdmtl.%d.%x", (int)getpid(), off);
+			int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+			if (fd < 0)
+				return;
+			shm_unlink(name);
+			if (!ftruncate(fd, (off_t)n) && map(at, fd)) {
+				memcpy(at, p, n);
+				shared = map(p, fd);
+			}
+			close(fd);
+		}
+		~HostPages() {
+			mmap(pdmtl_arena() + off, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+			heap.free(raw);
+		}
+		bool map(uint8_t *at, int fd) {
+			return mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == at;
+		}
+
+		// pages already shared are used again, a second mapping would cut the first one off
+		static std::shared_ptr<HostPages> get(uint8_t *p, size_t n) {
+			std::lock_guard<std::mutex> lock(mu);
+
+			for (auto it = live.begin(); it != live.end();) {
+				auto h = it->second.lock();
+				if (!h) {
+					it = live.erase(it);
+					continue;
+				}
+				if (p >= h->host && p + n <= h->host + h->size)
+					return h;
+				if (p < h->host + h->size && h->host < p + n)
+					return nullptr;
+				++it;
+			}
+			auto h = std::make_shared<HostPages>(p, n);
+			if (!h->shared)
+				return nullptr;
+			live[p] = h;
+			return h;
+		}
+	};
+	std::mutex HostPages::mu;
+	std::map<uint8_t *, std::weak_ptr<HostPages>> HostPages::live;
+
+	std::shared_ptr<Indium::Buffer> newHostBuffer(std::shared_ptr<Indium::Device> device, void *p, size_t length,
+	                                              std::function<void()> done) {
+		struct Backing {
+			std::shared_ptr<HostPages> pages;
+			std::function<void()> done;
+			~Backing() {
+				pages.reset();
+				if (done)
+					done();
+			}
+		};
+
+		if (!p || !length || ((uintptr_t)p | length) & (HostPages::page - 1))
+			return nullptr;
+		auto pages = HostPages::get((uint8_t *)p, length);
+		if (!pages)
+			return nullptr;
+		auto b = std::make_shared<Backing>();
+		b->pages = pages, b->done = std::move(done);
+		uint32_t off = pages->off + (uint32_t)((uint8_t *)p - pages->host);
+		pdmtl_modified(off, (uint32_t)length);
+		return std::make_shared<Buffer>(std::dynamic_pointer_cast<Device>(device), length, off, b, p);
 	}
 
 	std::shared_ptr<Indium::Texture> newPlacedTexture(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,

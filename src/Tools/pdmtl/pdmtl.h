@@ -117,6 +117,12 @@ void pdmtl_fill(const struct PDDrawTex *t, const double rgba[4]);
 #define PDMTL_CLEAR_DEPTH 1
 #define PDMTL_CLEAR_STENCIL 2
 void pdmtl_fill_depth(const struct PDDrawTex *t, float depth, unsigned stencil, int which);
+// a multisampled level into a plain one of the same format: samples sit sampleBytes apart. The depth and stencil
+// ways are followed by MTLMultisampleDepthResolveFilter: sample 0, or the sample with the lowest or highest depth
+#define PDMTL_RESOLVE_AVERAGE 0
+#define PDMTL_RESOLVE_DEPTH 1
+#define PDMTL_RESOLVE_STENCIL 4
+void pdmtl_resolve(const struct PDDrawTex *src, unsigned samples, uint32_t sampleBytes, const struct PDDrawTex *dst, int how);
 
 // resident resources on the Vulkan executor (vk.h), callers mark texture writes and managed buffer ranges
 // shared buffers use page faults or content hashes, and a sync comes before reading GPU-written bytes

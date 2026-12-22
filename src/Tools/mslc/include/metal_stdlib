@@ -191,6 +191,10 @@ template <class V, class... A> inline V __pd_make(A... a) {
 }
 
 // a scalar operand mslc.sh wrapped: converted to the vector's element type, as MSL does
+// a copy without an address space, for the operand mslc.sh wraps
+template <class T> inline T __pd_rv(const T &x) {
+  return x;
+}
 template <class U> struct __pd_swt {
   U v;
 };
@@ -708,14 +712,41 @@ PD_LANE_ALL(PD_LANE2, quad_shuffle)
 PD_LANE_ALL(PD_LANE2, quad_shuffle_xor)
 PD_LANE_ALL(PD_LANE2, quad_shuffle_up)
 PD_LANE_ALL(PD_LANE2, quad_shuffle_down)
-__attribute__((convergent, nothrow)) bool simd_is_first() __asm__("air.simd_is_first");
+PD_LANE_NUM(PD_LANE1, quad_sum)
+PD_LANE_NUM(PD_LANE1, quad_product)
+PD_LANE_NUM(PD_LANE1, quad_min)
+PD_LANE_NUM(PD_LANE1, quad_max)
+PD_LANE_NUM(PD_LANE1, quad_prefix_exclusive_sum)
+PD_LANE_NUM(PD_LANE1, quad_prefix_inclusive_sum)
+PD_LANE_NUM(PD_LANE1, quad_prefix_exclusive_product)
+PD_LANE_NUM(PD_LANE1, quad_prefix_inclusive_product)
+PD_LANE_INT(PD_LANE1, quad_and)
+PD_LANE_INT(PD_LANE1, quad_or)
+PD_LANE_INT(PD_LANE1, quad_xor)
+PD_LANE_ALL(PD_LANE1, quad_broadcast_first)
+__attribute__((nothrow)) uint __pd_quad_lane() __asm__("air.quad_lane_index");
+// every lane's value is read with a constant lane, which is all a fragment's quad can do on Vulkan
+template <class T> inline T __pd_quad_rotate(T x, uint delta) {
+  T v[4] = { quad_broadcast(x, 0u), quad_broadcast(x, 1u), quad_broadcast(x, 2u), quad_broadcast(x, 3u) };
+  return v[(__pd_quad_lane() + delta) & 3];
+}
+template <class T> inline T quad_shuffle_rotate_down(T x, ushort delta) {
+  return __pd_quad_rotate(x, delta);
+}
+template <class T> inline T quad_shuffle_rotate_up(T x, ushort delta) {
+  return __pd_quad_rotate(x, 0u - delta);
+}
+__attribute__((nothrow)) uint __pd_simd_lane() __asm__("air.simd_lane_index");
+inline bool simd_is_first() {
+  return simd_prefix_exclusive_sum(1u) == 0;
+}
 __attribute__((convergent, nothrow)) bool simd_all(bool) __asm__("air.simd_all");
 __attribute__((convergent, nothrow)) bool simd_any(bool) __asm__("air.simd_any");
 inline bool simd_is_helper_thread() {
   return false;
 }
 
-// a simdgroup is 32 lanes here, so a vote is its low 32 bits; a lane's index is the count of lanes before it
+// a simdgroup is 32 lanes here, so a vote is its low 32 bits
 struct simd_vote {
   typedef uint64_t vote_t;
   vote_t v;
@@ -725,11 +756,33 @@ struct simd_vote {
   constexpr bool any() const { return v != 0; }
 };
 inline simd_vote simd_ballot(bool p) {
-  uint lane = simd_prefix_exclusive_sum(1u);
-  return simd_vote(simd_or(p ? 1u << lane : 0u));
+  return simd_vote(simd_or(p ? 1u << __pd_simd_lane() : 0u));
 }
 inline simd_vote simd_active_threads_mask() {
   return simd_ballot(true);
+}
+
+__attribute__((convergent, nothrow)) bool quad_all(bool) __asm__("air.quad_all");
+__attribute__((convergent, nothrow)) bool quad_any(bool) __asm__("air.quad_any");
+inline bool quad_is_first() {
+  return quad_prefix_exclusive_sum(1u) == 0;
+}
+inline bool quad_is_helper_thread() {
+  return false;
+}
+struct quad_vote {
+  typedef uint vote_t;
+  vote_t v;
+  explicit constexpr quad_vote(vote_t x = 0) : v(x) {}
+  explicit constexpr operator vote_t() const { return v; }
+  constexpr bool all() const { return v == 15; }
+  constexpr bool any() const { return v != 0; }
+};
+inline quad_vote quad_ballot(bool p) {
+  return quad_vote(quad_or(p ? 1u << __pd_quad_lane() : 0u));
+}
+inline quad_vote quad_active_threads_mask() {
+  return quad_ballot(true);
 }
 
 // atomics: air.atomic.<global|local>.<op>.<s|u>.i32(ptr, value, order, scope, volatile)
@@ -741,6 +794,11 @@ enum memory_order {
   memory_order_seq_cst = 5
 };
 enum thread_scope { thread_scope_thread = 0, thread_scope_simdgroup = 4, thread_scope_threadgroup = 1, thread_scope_device = 2 };
+__attribute__((nothrow)) void __pd_mem_barrier(uint, uint) __asm__("air.mem_barrier");
+inline void atomic_thread_fence(mem_flags f, memory_order o, thread_scope s = thread_scope_device) {
+  if (o != memory_order_relaxed)
+    __pd_mem_barrier((uint)f, (uint)s);
+}
 // atomic_int and atomic_uint are clang's OpenCL _Atomic types, same layout
 
 #define PD_ATOMIC(fn, op)                                                                                               \
@@ -1262,6 +1320,9 @@ template <class T, access A = access::sample, memory_coherence __MC = memory_coh
   vec<T, 4> sample(sampler s, float2 c, uint i, level l, int2 off = (int2)0) const {
     return __pd_tex2da<T>::sample(__h, __pd_smp(s), c, i, off, true, l.lod);
   }
+  vec<T, 4> sample(sampler s, float2 c, uint i, bias b, int2 off = (int2)0) const {
+    return __pd_tex2da<T>::sample(__h, __pd_smp(s), c, i, off, false, b.value);
+  }
   vec<T, 4> read(uint2 c, uint i, uint lod = 0) const {
     return __pd_tex2da<T>::read(__h, c, i, lod, (int)A);
   }
@@ -1486,8 +1547,7 @@ template <class T, access A = access::read, memory_coherence __MC = memory_coher
   }
 };
 
-// multisampled textures in Apple's shapes (read: coordinate, sample, access). air2spv has no multisampled images
-// yet, so these functions do not run
+// multisampled textures in Apple's shapes (read: coordinate, sample, access)
 struct _texture_2d_ms_t;
 struct _texture_2d_ms_array_t;
 template <class T> struct __pd_tex2dms;
@@ -2274,9 +2334,15 @@ PD_LIMITS_INT(ulong, 0ul, 18446744073709551615ul, 64, false)
 PD_LIMITS_FLOAT(float, uint, 0x00800000u, 0x7f7fffffu, 0x34000000u, 0x7f800000u, 0x7fc00000u, 24)
 PD_LIMITS_FLOAT(half, ushort, 0x0400u, 0x7bffu, 0x1400u, 0x7c00u, 0x7e00u, 11)
 
-// a pixel's sample positions: one sample, in the middle
-inline float2 get_sample_position(uint) {
-  return float2(0.5f);
+__attribute__((const, nothrow)) uint get_num_samples() __asm__("air.get_num_samples.i32");
+// a pixel's sample positions, those of Apple's GPUs
+inline float2 get_sample_position(uint i) {
+  switch (get_num_samples()) {
+  case 2: return i ? (float2)(0.25f, 0.25f) : (float2)(0.75f, 0.75f);
+  case 4:
+    return i == 0 ? (float2)(0.375f, 0.125f) : i == 1 ? (float2)(0.875f, 0.375f) : i == 2 ? (float2)(0.125f, 0.625f) : (float2)(0.625f, 0.875f);
+  default: return (float2)(0.5f);
+  }
 }
 
 struct MTLQuadTessellationFactorsHalf {

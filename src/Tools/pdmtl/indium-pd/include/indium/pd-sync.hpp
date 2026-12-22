@@ -26,6 +26,9 @@ namespace IndiumPD {
 	std::shared_ptr<void> newArenaRange(size_t size);
 	std::shared_ptr<Indium::Buffer> newPlacedBuffer(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
 	                                                size_t length);
+	// a buffer over the caller's pages (whole 16 KB ones), null when they can't be shared. done runs when it goes away
+	std::shared_ptr<Indium::Buffer> newHostBuffer(std::shared_ptr<Indium::Device> device, void *p, size_t length,
+	                                              std::function<void()> done);
 	std::shared_ptr<Indium::Texture> newPlacedTexture(std::shared_ptr<Indium::Device> device, std::shared_ptr<void> range, size_t offset,
 	                                                  const Indium::TextureDescriptor &descriptor);
 	// a texture over a buffer's bytes, rows have to be the format's tight rows

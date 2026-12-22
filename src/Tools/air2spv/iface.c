@@ -218,6 +218,12 @@ static void texture_param(struct a2s *a, LLVMValueRef p, unsigned loc, const cha
       a2s_fail(a, "cube texture %u both sampled and read by texel", loc);
     as_array = 1, dim = SpvDim2D;
   }
+  if (strstr(tname, "_ms")) {
+    r->ms = spv_id(&a->s);
+    spv_op(&a->s.globals, SpvOpSpecConstant, 3, spv_t_uint(&a->s), r->ms, 1);
+    spv_deco(&a->s, r->ms, SpvDecorationSpecId, 1, A2S_SPEC_SAMPLES + loc);
+    as_array = 1;
+  }
   r->cube = cube && !as_array, r->arrayed = arrayed || as_array;
   if (cube && arrayed && !as_array)
     spv_cap(&a->s, r->storage ? SpvCapabilityImageCubeArray : SpvCapabilitySampledCubeArray);
@@ -599,7 +605,28 @@ static void kernel_builtin(struct a2s *a, LLVMValueRef p, const char *kind) {
     a2s_fail(a, "kernel parameter %s", kind);
   }
 
+  if ((!strncmp(kind, "air.thread_", 11)) && a->nthread_args < (int)A2S_ARRAY_LEN(a->thread_args))
+    a->thread_args[a->nthread_args++] = p;
   a2s_set(a, p, v);
+}
+
+// the same parameters outside a kernel, where Vulkan's subgroups are the simdgroups and quads
+static int stage_lanes(struct a2s *a, LLVMValueRef p, const char *kind) {
+  uint32_t ut = spv_t_uint(&a->s), v;
+
+  if (!strcmp(kind, "air.threads_per_simdgroup")) {
+    v = a2s_input_var(a, ut, SpvBuiltInSubgroupSize, -1);
+  } else if (!strcmp(kind, "air.thread_index_in_simdgroup") || !strcmp(kind, "air.thread_index_in_quadgroup")) {
+    v = a2s_input_var(a, ut, SpvBuiltInSubgroupLocalInvocationId, -1);
+  } else {
+    return 0;
+  }
+  spv_cap(&a->s, SpvCapabilityGroupNonUniform);
+  v = pro_op(a, SpvOpLoad, ut, &v, 1);
+  if (strstr(kind, "quadgroup"))
+    v = pro_op(a, SpvOpBitwiseAnd, ut, (uint32_t[]){ v, spv_c_u32(&a->s, 3) }, 2);
+  a2s_set(a, p, builtin_param(a, LLVMTypeOf(p), v, 1));
+  return 1;
 }
 
 static uint32_t size_spec(struct a2s *a, unsigned first) {
@@ -742,6 +769,8 @@ static void arg(struct a2s *a, LLVMValueRef desc, int list) {
   } else if (!strcmp(kind, "air.imageblock")) {
     // the imageblock parameter itself carries nothing: imageblock_data and the implicit loads use the tile.
     // An explicit one's size came from air.imageblock_data_size
+  } else if (!a->wg_size && stage_lanes(a, p, kind)) {
+    // done
   } else if (!strncmp(kind, "air.thread", 10) || !strncmp(kind, "air.threadgroup", 15) ||
              !strncmp(kind, "air.simd", 8) || !strcmp(kind, "air.threads_per_simdgroup")) {
     kernel_builtin(a, p, kind);
@@ -787,12 +816,12 @@ static void output_var(struct a2s *a, LLVMTypeRef t, int member, LLVMValueRef md
       bi = SpvBuiltInFragDepth;
     } else if (!strcmp(s, "air.sample_mask")) {
       bi = SpvBuiltInSampleMask;
+    } else if (!strcmp(s, "air.stencil")) {
+      a2s_fail(a, "stencil output");
     } else if (!strcmp(s, "air.clip_distance")) {
-      skip = 1;
-      a2s_note(a, "clip distance output dropped");
+      a2s_fail(a, "clip distance output");
     } else if (!strcmp(s, "air.render_target_array_index") || !strcmp(s, "air.viewport_array_index")) {
-      skip = 1;
-      a2s_note(a, "%s output dropped, layer and viewport 0 are drawn", s);
+      a2s_fail(a, "%s output", s);
     } else if (!strcmp(s, "air.vertex_output") && j + 1 < nf && md_str(f[j + 1], s, sizeof(s))) {
       struct a2s_varying *v = &a->r->var[a->r->nvar];
       if (a->r->nvar == A2S_MAX_VARYINGS)

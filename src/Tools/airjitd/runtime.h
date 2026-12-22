@@ -88,6 +88,10 @@ enum {
 };
 enum { PD_LANES_U32, PD_LANES_S32, PD_LANES_F32, PD_LANES_F16, PD_LANES_U16, PD_LANES_S16, PD_LANES_BOOL };
 void pd_lanes(uint32_t op, uint32_t width, uint32_t kind, uint32_t count, const void *in, void *out, uint32_t arg);
+// before each lane operation, where in the code it is, counted from 1: only the lanes that are at the same one take part
+void pd_lane_site(uint32_t site);
+// the calling thread's lane
+uint32_t pd_lane_index(uint32_t width);
 // whether the calling thread runs as one of a group's fibers
 int pd_in_fibers(void);
 

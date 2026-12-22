@@ -44,6 +44,9 @@ struct a2s_resource {
   // storage textures: the id of the bool spec constant 64 + metal (BGRA bytes bound as RGBA), 0 none
   uint32_t bgra_spec;
   uint64_t state;
+  // a multisampled texture: a 2D array whose slices are layer 0's samples, then layer 1's. ms is the id of the uint
+  // spec constant 128 + metal, how many samples it has
+  uint32_t ms;
   // a texture_buffer: a uniform (sampled) or storage texel buffer of w texels at the PDDrawTex's bytes
   uint32_t texel;
 };
@@ -220,6 +223,8 @@ static inline uint32_t a2s_sampler_flags(uint64_t s) {
 #define A2S_SPEC_BGRA 64
 // 96 + i: stage_in attribute i has a signed format this many bits wide (8 or 16), 32 = nothing to extend
 #define A2S_SPEC_VIN_SIGNED 96
+// 128 + i: multisampled texture i's samples
+#define A2S_SPEC_SAMPLES 128
 
 // translates the entry function of one metallib. words is malloc'd, errors go to err
 int a2s_translate(const uint8_t *mtl, uint32_t size, const struct a2s_options *opt, uint32_t **words,

@@ -486,6 +486,13 @@ static uint32_t texel_coord(struct a2s *a, struct call *c, struct handle h, cons
   // a texel buffer takes the index itself, a 1D texture is bound as one row of a 2D image
   if (h.res >= 0 && a->r->res[h.res].texel)
     return coord;
+  // the sample's slice: layer * samples + sample
+  if (h.res >= 0 && a->r->res[h.res].ms) {
+    layer = arrayed ? a2s_op2(a, SpvOpIMul, ut, arg(a, c, (*next)++), a->r->res[h.res].ms) : 0;
+    layer = layer ? a2s_op2(a, SpvOpIAdd, ut, layer, arg(a, c, *next)) : arg(a, c, *next);
+    ++*next;
+    return join_lane(a, coord, 2, ut, layer);
+  }
   if (!cube && !arrayed && a2s_lanes(arg_t(c, at)) == 1)
     return join_lane(a, coord, 1, ut, spv_c_u32(&a->s, 0));
   if (!(cube || arrayed) || c->n <= *next)
@@ -631,11 +638,20 @@ static int air_write_tex(struct a2s *a, struct call *c) {
 
 // air.get_<width|height|depth|array_size|num_mip_levels>_texture_<type>(tex[, lod])
 static int air_tex_size(struct a2s *a, struct call *c) {
-  struct handle tex = a2s_handle(a, arg_v(c, 0));
-  int storage = tex.res >= 0 && a->r->res[tex.res].storage;
+  struct handle tex;
+  int storage;
   const char *what = c->op + 4;
   uint32_t ut = spv_t_uint(&a->s), sz, r, img;
-  unsigned comps = 2 + (tex.arrayed || tex.three ? 1 : 0), pick;
+  unsigned comps, pick;
+
+  // get_num_samples(), the draw's: multisampled ones run on the CPU
+  if (!c->n) {
+    a2s_set(a, c->in, spv_c_u32(&a->s, 1));
+    return 1;
+  }
+  tex = a2s_handle(a, arg_v(c, 0));
+  storage = tex.res >= 0 && a->r->res[tex.res].storage;
+  comps = 2 + (tex.arrayed || tex.three ? 1 : 0);
 
   // a texture written at several levels is an array of level views: level 0's view has the full size
   img = load_h(a, tex,
@@ -650,7 +666,7 @@ static int air_tex_size(struct a2s *a, struct call *c) {
     return 1;
   }
   if (!strncmp(what, "num_samples", 11)) {
-    a2s_set(a, c->in, a2s_mask(a, c->rt, spv_c_u32(&a->s, 1)));
+    a2s_set(a, c->in, a2s_mask(a, c->rt, tex.res >= 0 && a->r->res[tex.res].ms ? a->r->res[tex.res].ms : spv_c_u32(&a->s, 1)));
     return 1;
   }
   if (!strncmp(what, "num_mip_levels", 14)) {
@@ -668,6 +684,8 @@ static int air_tex_size(struct a2s *a, struct call *c) {
     r = spv_c_u32(&a->s, 1);
   else
     r = a2s_op(a, SpvOpCompositeExtract, ut, (uint32_t[]){ sz, pick }, 2);
+  if (what[0] == 'a' && tex.res >= 0 && a->r->res[tex.res].ms)
+    r = a2s_op2(a, SpvOpUDiv, ut, r, a->r->res[tex.res].ms);
   // a cube array bound as faces counts its cubes
   if (what[0] == 'a' && tex.cube_as_array && tex.cube == 3)
     r = a2s_op2(a, SpvOpUDiv, ut, r, spv_c_u32(&a->s, 6));
@@ -692,7 +710,9 @@ static int air_barrier(struct a2s *a, struct call *c, int simd, int control) {
   uint32_t flags = c->n > 0 && LLVMIsAConstantInt(arg_v(c, 0)) ? (uint32_t)LLVMConstIntGetZExtValue(arg_v(c, 0)) : 3;
   uint32_t scope = spv_c_u32(&a->s, simd ? SpvScopeSubgroup : SpvScopeWorkgroup), w[3];
 
-  w[0] = scope, w[1] = scope, w[2] = spv_c_u32(&a->s, semantics(flags));
+  // a fence for the whole device, not just the threadgroup
+  int device = !control && c->n > 1 && LLVMIsAConstantInt(arg_v(c, 1)) && LLVMConstIntGetZExtValue(arg_v(c, 1)) == 2;
+  w[0] = scope, w[1] = device ? spv_c_u32(&a->s, SpvScopeDevice) : scope, w[2] = spv_c_u32(&a->s, semantics(flags));
   if (control) {
     a2s_stmt(a, SpvOpControlBarrier, w, 3);
     a->uses_barrier = 1, a->shader_barrier = 1;
@@ -1033,6 +1053,22 @@ static uint32_t lane_load(struct a2s *a, LLVMTypeRef vt, uint32_t idx) {
   return lane_unpack(a, vt, a2s_op1(a, SpvOpLoad, u4, a2s_op2(a, SpvOpAccessChain, pt, lane_mem(a), idx)));
 }
 
+// a kernel's threads in one group
+static uint32_t group_threads(struct a2s *a) {
+  uint32_t ut = spv_t_uint(&a->s), s = a->lsize ? a->lsize : a->wg_size, n = 0;
+
+  for (uint32_t k = 0; k < 3; k++) {
+    uint32_t e = a2s_op(a, SpvOpCompositeExtract, ut, (uint32_t[]){ s, k }, 2);
+    n = k ? a2s_op2(a, SpvOpIMul, ut, n, e) : e;
+  }
+  return n;
+}
+
+static uint32_t subgroup_lane(struct a2s *a) {
+  spv_cap(&a->s, SpvCapabilityGroupNonUniform);
+  return a2s_op1(a, SpvOpLoad, spv_t_uint(&a->s), a2s_input_var(a, spv_t_uint(&a->s), SpvBuiltInSubgroupLocalInvocationId, -1));
+}
+
 enum { L_INDEX, L_XOR, L_UP, L_DOWN, L_FIRST, L_SUM, L_PRODUCT, L_MIN, L_MAX, L_AND, L_OR, L_XORR, L_EXSUM, L_INSUM,
        L_EXPROD, L_INPROD, L_ALL, L_ANY };
 
@@ -1052,6 +1088,79 @@ static uint32_t lane_fold(struct a2s *a, LLVMTypeRef vt, unsigned op, int sgn, u
   }
 }
 
+// whether v can differ between the threads of a group, as far as its operands tell
+static int varies(struct a2s *a, LLVMValueRef v, int depth) {
+  size_t len = 0;
+  int i, n;
+
+  if (LLVMIsAArgument(v)) {
+    for (i = 0; i < a->nthread_args; i++) {
+      if (a->thread_args[i] == v)
+        return 1;
+    }
+    return 0;
+  }
+  if (!LLVMIsAInstruction(v) || !depth)
+    return 0;
+  if (LLVMIsAAllocaInst(v) || LLVMIsAAtomicRMWInst(v) || LLVMIsAAtomicCmpXchgInst(v))
+    return 1;
+  if (LLVMIsACallInst(v) && LLVMGetCalledValue(v)) {
+    const char *name = LLVMGetValueName2(LLVMGetCalledValue(v), &len);
+    if (len > 11 && !strncmp(name, "air.atomic.", 11))
+      return 1;
+    // one result for the whole group
+    if (len > 9 && (!strncmp(name, "air.simd_", 9) || !strncmp(name, "air.quad_", 9)) && !strstr(name, "prefix") &&
+        !strstr(name, "shuffle") && !strstr(name, "lane_index"))
+      return 0;
+  }
+  n = LLVMIsAPHINode(v) ? (int)LLVMCountIncoming(v) : LLVMGetNumOperands(v);
+  for (i = 0; i < n; i++) {
+    if (varies(a, LLVMIsAPHINode(v) ? LLVMGetIncomingValue(v, (unsigned)i) : LLVMGetOperand(v, (unsigned)i), depth - 1))
+      return 1;
+  }
+  return 0;
+}
+
+// whether a path from block from gets to block to, never entering avoid. seen has room for every block
+static int reaches(LLVMBasicBlockRef from, LLVMBasicBlockRef to, LLVMBasicBlockRef avoid, LLVMBasicBlockRef *seen, int *n) {
+  LLVMValueRef t = LLVMGetBasicBlockTerminator(from);
+
+  if (from == avoid)
+    return 0;
+  if (to ? from == to : LLVMIsAReturnInst(t) != NULL)
+    return 1;
+  for (int i = 0; i < *n; i++) {
+    if (seen[i] == from)
+      return 0;
+  }
+  seen[(*n)++] = from;
+  for (unsigned i = 0; i < LLVMGetNumSuccessors(t); i++) {
+    if (reaches(LLVMGetSuccessor(t, i), to, avoid, seen, n))
+      return 1;
+  }
+  return 0;
+}
+
+// whether some threads of a group skip in: a condition that varies between them decides if it runs
+static int in_branch(struct a2s *a, LLVMValueRef in) {
+  LLVMBasicBlockRef at = LLVMGetInstructionParent(in), *seen = malloc(LLVMCountBasicBlocks(a->fn) * sizeof(*seen));
+  int found = 0;
+
+  for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(a->fn); b && seen && !found; b = LLVMGetNextBasicBlock(b)) {
+    LLVMValueRef t = LLVMGetBasicBlockTerminator(b);
+    int n = 0, skips = 0;
+
+    if (b == at || LLVMGetNumSuccessors(t) < 2 || !reaches(b, at, 0, seen, &n))
+      continue;
+    for (unsigned i = 0; i < LLVMGetNumSuccessors(t) && !skips; i++) {
+      n = 0, skips = reaches(LLVMGetSuccessor(t, i), 0, at, seen, &n);
+    }
+    found = skips && varies(a, LLVMGetOperand(t, 0), 8);
+  }
+  free(seen);
+  return found;
+}
+
 static uint32_t lanes(struct a2s *a, struct call *c, unsigned op, unsigned width, uint32_t larg, int sgn) {
   LLVMTypeRef vt = arg_t(c, 0);
   uint32_t ut = spv_t_uint(&a->s), bt = spv_t_bool(&a->s), u4 = spv_t_vec(&a->s, ut, 4), me, base, w[3], r;
@@ -1059,6 +1168,9 @@ static uint32_t lanes(struct a2s *a, struct call *c, unsigned op, unsigned width
 
   if (!a->wg_size || a->stage == A2S_TILE)
     a2s_fail(a, "lane operation %s outside a compute kernel", c->op);
+  // the threads meet at a barrier here, which every one of them has to reach
+  if (in_branch(a, c->in))
+    a2s_fail(a, "lane operation %s in a branch", c->op);
   a2s_logical_group(a);
   me = a->lindex;
   base = a2s_op2(a, SpvOpBitwiseAnd, ut, me, spv_c_u32(&a->s, ~(width - 1)));
@@ -1096,6 +1208,8 @@ static uint32_t lanes(struct a2s *a, struct call *c, unsigned op, unsigned width
       init = lane_load(a, vt, base);
     end = op == L_EXSUM || op == L_EXPROD ? me : op == L_INSUM || op == L_INPROD ? a2s_op2(a, SpvOpIAdd, ut, me, spv_c_u32(&a->s, 1))
                                                  : a2s_op2(a, SpvOpIAdd, ut, base, spv_c_u32(&a->s, width));
+    // a group's last quad or simdgroup can be a part of one
+    end = a2s_ext(a, GLSLstd450UMin, ut, (uint32_t[]){ end, group_threads(a) }, 2);
     spv_op(&a->vars, SpvOpVariable, 3, spv_t_ptr(&a->s, SpvStorageClassFunction, ty), acc, SpvStorageClassFunction);
     spv_op(&a->vars, SpvOpVariable, 3, spv_t_ptr(&a->s, SpvStorageClassFunction, ut), kv, SpvStorageClassFunction);
     spv_op(&a->body, SpvOpStore, 2, acc, init);
@@ -1135,13 +1249,63 @@ static const struct {
   { "simd_prefix_inclusive_product.", L_INPROD, 0 }, { "simd_all", L_ALL, 0 }, { "simd_any", L_ANY, 0 },
 };
 
+// outside kernels Vulkan's own subgroups do it: a fragment's quad is one of lavapipe's
+static uint32_t stage_lanes(struct a2s *a, struct call *c, unsigned op, unsigned width, uint32_t larg, int sgn) {
+  LLVMTypeRef vt = arg_t(c, 0);
+  uint32_t ut = spv_t_uint(&a->s), ty = a2s_type(a, vt), v = arg(a, c, 0), w[4];
+  int isf = LLVMGetTypeKind(a2s_scalar(vt)) != LLVMIntegerTypeKind;
+  unsigned sop = op == L_PRODUCT || op == L_EXPROD || op == L_INPROD ? (isf ? SpvOpGroupNonUniformFMul : SpvOpGroupNonUniformIMul)
+                 : op == L_MIN ? (isf ? SpvOpGroupNonUniformFMin : sgn ? SpvOpGroupNonUniformSMin : SpvOpGroupNonUniformUMin)
+                 : op == L_MAX ? (isf ? SpvOpGroupNonUniformFMax : sgn ? SpvOpGroupNonUniformSMax : SpvOpGroupNonUniformUMax)
+                 : op == L_AND ? SpvOpGroupNonUniformBitwiseAnd : op == L_OR ? SpvOpGroupNonUniformBitwiseOr
+                 : op == L_XORR ? SpvOpGroupNonUniformBitwiseXor : isf ? SpvOpGroupNonUniformFAdd : SpvOpGroupNonUniformIAdd;
+
+  if (width == 4 && a->stage != A2S_FRAGMENT)
+    a2s_fail(a, "quad operation %s outside a fragment function", c->op);
+  a->uses_quad = 1;
+  w[0] = spv_c_u32(&a->s, SpvScopeSubgroup), w[1] = v, w[2] = larg;
+  switch (op) {
+  case L_XOR: case L_INDEX:
+    spv_cap(&a->s, SpvCapabilityGroupNonUniformShuffle);
+    if (op == L_XOR)
+      w[2] = a2s_op2(a, SpvOpBitwiseXor, ut, subgroup_lane(a), larg);
+    return a2s_op(a, SpvOpGroupNonUniformShuffle, ty, w, 3);
+  case L_UP: case L_DOWN:
+    spv_cap(&a->s, SpvCapabilityGroupNonUniformShuffleRelative);
+    return a2s_op(a, op == L_UP ? SpvOpGroupNonUniformShuffleUp : SpvOpGroupNonUniformShuffleDown, ty, w, 3);
+  case L_FIRST:
+    spv_cap(&a->s, SpvCapabilityGroupNonUniformBallot);
+    return a2s_op(a, SpvOpGroupNonUniformBroadcastFirst, ty, w, 2);
+  case L_ALL: case L_ANY:
+    spv_cap(&a->s, SpvCapabilityGroupNonUniformVote);
+    return a2s_op(a, op == L_ALL ? SpvOpGroupNonUniformAll : SpvOpGroupNonUniformAny, ty, w, 2);
+  default:
+    spv_cap(&a->s, SpvCapabilityGroupNonUniformArithmetic);
+    w[1] = op == L_EXSUM || op == L_EXPROD ? SpvGroupOperationExclusiveScan
+           : op == L_INSUM || op == L_INPROD ? SpvGroupOperationInclusiveScan : SpvGroupOperationReduce;
+    w[2] = v;
+    return a2s_op(a, sop, ty, w, 3);
+  }
+}
+
 static int air_simd(struct a2s *a, struct call *c) {
+  unsigned width = c->op[0] == 'q' ? 4 : 32;
+
+  if (strstr(c->op, "_lane_index")) {
+    uint32_t ut = spv_t_uint(&a->s), me;
+    if (a->wg_size)
+      a2s_logical_group(a);
+    me = a->wg_size ? a->lindex : subgroup_lane(a);
+    a2s_set(a, c->in, a2s_op2(a, SpvOpBitwiseAnd, ut, me, spv_c_u32(&a->s, width - 1)));
+    return 1;
+  }
   for (unsigned i = 0; i < A2S_ARRAY_LEN(simd_ops); i++) {
     uint32_t larg;
-    if (strncmp(c->op, simd_ops[i].name, strlen(simd_ops[i].name)))
+    // the same after simd_ and quad_
+    if (strncmp(c->op + 5, simd_ops[i].name + 5, strlen(simd_ops[i].name + 5)))
       continue;
     larg = simd_ops[i].arg && c->n > 1 ? arg(a, c, 1) : spv_c_u32(&a->s, 0);
-    a2s_set(a, c->in, lanes(a, c, simd_ops[i].op, 32, larg, strstr(c->op, ".s.") != NULL));
+    a2s_set(a, c->in, (a->wg_size ? lanes : stage_lanes)(a, c, simd_ops[i].op, width, larg, strstr(c->op, ".s.") != NULL));
     return 1;
   }
   return 0;

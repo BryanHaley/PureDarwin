@@ -859,7 +859,7 @@ extern "C" int pd_vk_enabled(void) __attribute__((weak_import));
   return NO;
 }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count {
-  return count == 1;
+  return count == 1 || count == 2 || count == 4;
 }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
   return count == 1;
@@ -1707,13 +1707,17 @@ NSData *PDMetalCompileViaService(NSString *source, NSDictionary *macros, NSStrin
                        numRegions:(NSUInteger)n {
   (void)pixel, (void)tile, (void)size, (void)mode, (void)n;
 }
-// Vulkan can't use memory it didn't allocate here
 - (id<MTLBuffer>)newBufferWithBytesNoCopy:(void *)p
                                    length:(NSUInteger)len
                                   options:(NSUInteger)opts
                               deallocator:(void (^)(void *, NSUInteger))dealloc {
-  (void)p, (void)len, (void)opts, (void)dealloc;
-  return nil;
+  std::function<void()> done;
+  if (dealloc) {
+    std::shared_ptr<void> block((void *)Block_copy(dealloc), [](void *b) { Block_release(b); });
+    done = [block, p, len] { ((void (^)(void *, NSUInteger))block.get())(p, len); };
+  }
+  auto b = IndiumPD::newHostBuffer(self.device, p, len, done);
+  return b ? [[MTLBufferInternal alloc] initWithBuffer:b device:self resourceOptions:opts] : nil;
 }
 @end
 
@@ -1777,7 +1781,7 @@ PD_IGNORED_STAGE(Mesh)
                         indexOffset, instances, baseInstance);
 }
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset {
-  (void)mode, (void)offset;
+  self.encoder->setVisibilityResultMode((Indium::VisibilityResultMode)mode, offset);
 }
 @end
 

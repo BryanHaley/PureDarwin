@@ -33,8 +33,8 @@ std::set<const FunctionDecl *> tg_kernels;
 
 const char *const msl_names[] = {
   "buffer", "texture", "sampler", "threadgroup_buffer", "stage_in", "position", "user", "color", "attribute",
-  "vertex_id", "instance_id", "base_vertex", "base_instance", "front_facing", "point_coord", "sample_id",
-  "sample_mask", "depth", "point_size", "clip_distance", "flat", "center_perspective", "center_no_perspective",
+  "vertex_id", "instance_id", "base_vertex", "base_instance", "front_facing", "point_coord", "primitive_id", "sample_id",
+  "sample_mask", "depth", "stencil", "point_size", "clip_distance", "flat", "center_perspective", "center_no_perspective",
   "centroid_perspective", "centroid_no_perspective", "sample_perspective", "sample_no_perspective",
   "thread_position_in_grid", "thread_position_in_threadgroup", "threadgroup_position_in_grid",
   "threads_per_threadgroup", "threadgroups_per_grid", "threads_per_grid", "thread_index_in_threadgroup",
@@ -210,9 +210,12 @@ struct Desc {
     pp.SuppressScope = false;
   }
 
-  // the LLVM value type a scalar or vector becomes: f32 f16 s32 u32 s16 u16 s8 u8 b1, x lanes
+  // the LLVM value type a scalar or vector becomes: f32 f16 s32 u32 s16 u16 s8 u8 b1, x lanes. An array (clip
+  // distances) has its length in front, [2]f32
   std::string lty(QualType t) {
     t = t.getCanonicalType();
+    if (auto *at = ctx.getAsConstantArrayType(t))
+      return "[" + std::to_string(at->getSize().getZExtValue()) + "]" + lty(at->getElementType());
     unsigned n = 0;
 
     if (auto *v = t->getAs<ExtVectorType>()) {

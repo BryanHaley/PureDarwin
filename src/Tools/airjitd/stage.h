@@ -13,8 +13,14 @@
 #define PD_ARG_SLOT 16
 #define PD_ARG_BYTES (PD_MAX_PARAMS * PD_ARG_SLOT)
 #define PD_OUT_BYTES (PD_MAX_RESULTS * 16)
-// elemRT of a fragment's depth output
+// elemRT of a fragment's depth and sample mask outputs
 #define PD_RT_DEPTH 0xfe
+#define PD_RT_MASK 0xfd
+#define PD_RT_STENCIL 0xfc
+#define PD_MAX_CLIPS 8
+
+// a vertex output that is not a varying (elemSkip)
+enum { PD_SKIP = 1, PD_SKIP_POINT_SIZE, PD_SKIP_CLIP, PD_SKIP_LAYER, PD_SKIP_VIEWPORT };
 
 // what a shader parameter is bound to, from its air.* argument descriptor
 enum {
@@ -52,6 +58,13 @@ enum {
   PK_VERTEX_INPUT,
   PK_BASE_INSTANCE,
   PK_BASE_VERTEX,
+  // fragment builtins
+  PK_SAMPLE_ID,
+  PK_SAMPLE_MASK,
+  PK_LAYER,
+  PK_VIEWPORT,
+  PK_POINT_COORD,
+  PK_PRIMITIVE_ID,
   PK_COUNT
 };
 
@@ -61,6 +74,9 @@ enum {
   PD_INTERP_LINEAR = 1,
   PD_INTERP_FLAT = 2,
 };
+
+// where in the pixel
+enum { PD_AT_CENTER, PD_AT_CENTROID, PD_AT_SAMPLE };
 
 // which entry point list a function came from
 enum {
@@ -79,21 +95,23 @@ struct StageInfo {
   unsigned elemBytes[PD_MAX_RESULTS], elemCount[PD_MAX_RESULTS], elemHalf[PD_MAX_RESULTS];
   // integer outputs: lane width in bytes (0 for half and float), unpacked as the number they hold
   unsigned elemInt[PD_MAX_RESULTS];
-  // vertex outputs that are not varyings: point size, clip distances
+  // vertex outputs that are not varyings: a PD_SKIP_ value
   unsigned elemSkip[PD_MAX_RESULTS];
   // a vertex stage's air.position output, unpacked ahead of the others (0 for any other stage)
   unsigned elemPos;
-  // fragment outputs: the colour attachment each one writes (air.render_target N), or PD_RT_DEPTH
+  // fragment outputs: the colour attachment each one writes (air.render_target N), or one of PD_RT_*
   unsigned elemRT[PD_MAX_RESULTS];
   // vertex outputs and fragment inputs pair up by a hash of their generated(..) or user(..) name, 0 none
   uint32_t elemVar[PD_MAX_RESULTS], pvar[PD_MAX_PARAMS];
-  uint8_t pinterp[PD_MAX_PARAMS];
+  uint8_t pinterp[PD_MAX_PARAMS], pat[PD_MAX_PARAMS];
   char name[64];
   unsigned pkind[PD_MAX_PARAMS], ploc[PD_MAX_PARAMS], pwidth[PD_MAX_PARAMS], pcount[PD_MAX_PARAMS];
   // parameters holding integers (vertex inputs convert to them)
   uint8_t pint[PD_MAX_PARAMS];
   // a fragment output that is the depth (air.depth)
-  int writesDepth;
+  int writesDepth, writesStencil, writesMask;
+  // runs once per sample
+  int perSample;
   int usesDeriv, readsDest, usesQuad, usesBarrier, usesLod;
   // reads a pointer or texture handle from memory, so it can reach resources the job does not bind
   int loadsPointers;
@@ -109,6 +127,8 @@ unsigned pd_param_kind(const char *attr, int stage_kind);
 
 // a stage result as floats, element by element, returning how many
 unsigned unpack_result(const struct StageInfo *si, const uint8_t *out, float *vals);
+// one output, at out
+unsigned pd_unpack_elem(const struct StageInfo *si, unsigned i, const uint8_t *out, float *vals);
 
 static inline void pd_stage_run(const struct StageInfo *si, void *args, void *out) {
   si->entry(args, out);
