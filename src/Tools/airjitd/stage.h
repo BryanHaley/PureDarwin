@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-#define PD_MAX_STAGES 4096
+#define PD_MAX_STAGES 32768
 #define PD_MAX_PARAMS 48
 #define PD_MAX_RESULTS 32
 #define PD_MAX_VARYINGS (PD_MAX_RESULTS * 4)
@@ -17,6 +17,8 @@
 #define PD_RT_DEPTH 0xfe
 #define PD_RT_MASK 0xfd
 #define PD_RT_STENCIL 0xfc
+// attachment 0's second source, [[color(0), index(1)]]
+#define PD_RT_SRC1 0xfb
 #define PD_MAX_CLIPS 8
 
 // a vertex output that is not a varying (elemSkip)
@@ -110,11 +112,14 @@ struct StageInfo {
   uint8_t pint[PD_MAX_PARAMS];
   // a fragment output that is the depth (air.depth)
   int writesDepth, writesStencil, writesMask;
+  // [[early_fragment_tests]]
+  int early;
   // runs once per sample
   int perSample;
   int usesDeriv, readsDest, usesQuad, usesBarrier, usesLod;
   // reads a pointer or texture handle from memory, so it can reach resources the job does not bind
   int loadsPointers;
+  int writesTextures;
 };
 
 struct StageInfo *pd_stage(uint32_t id);

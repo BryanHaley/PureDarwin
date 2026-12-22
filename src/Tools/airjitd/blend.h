@@ -41,6 +41,10 @@ enum {
   PD_BF_ONE_MINUS_BLEND_COLOR = 12,
   PD_BF_BLEND_ALPHA = 13,
   PD_BF_ONE_MINUS_BLEND_ALPHA = 14,
+  PD_BF_SRC1_COLOR = 15,
+  PD_BF_ONE_MINUS_SRC1_COLOR = 16,
+  PD_BF_SRC1_ALPHA = 17,
+  PD_BF_ONE_MINUS_SRC1_ALPHA = 18,
 };
 
 // the draw's setBlendColor, which the blend colour factors read
@@ -59,7 +63,7 @@ enum {
 // premultiplied source-over used when the kext did not find the pipeline's state
 int pd_blend_needs_dest(uint32_t st, const float *col);
 
-// col = what lands in the target given the destination d
-void pd_blend_pixel(uint32_t st, float *col, const float *d);
+// col = what lands in the target given the destination d and the shader's second source s1
+void pd_blend_pixel(uint32_t st, float *col, const float *s1, const float *d);
 
 #endif

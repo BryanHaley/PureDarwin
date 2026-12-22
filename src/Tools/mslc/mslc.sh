@@ -54,6 +54,7 @@ trap 'rm -rf "$tmp"' EXIT
 # boolN x = e; goes through boolN(e) as a short or char compare gives a mask of its own lane width
 # static_cast<float2>(v) and an indented float2 v(a, b); go through the float2(...) constructor macros
 # vec<bool, 4> is bool4, and with a size from a template a vector no other vec<T, N> is
+# a bool vector behind a buffer pointer or reference is bytes
 # a bare coherent goes: buffers are coherent across the device already
 # unsuffixed float literals get an f: clang still makes them double inside a template instantiation
 sed -E -e 's/\[\[[[:space:]]*threadgroup[[:space:]]*\(/[[threadgroup_buffer(/g' \
@@ -64,13 +65,14 @@ sed -E -e 's/\[\[[[:space:]]*threadgroup[[:space:]]*\(/[[threadgroup_buffer(/g' 
   -e 's/vec<[[:space:]]*bool[[:space:]]*,[[:space:]]*([234])[[:space:]]*>/bool\1/g' \
   -e 's/vec<[[:space:]]*bool[[:space:]]*,/vec<signed char,/g' \
   -e 's/(^|[^[:alnum:]_])coherent([[:space:]]+[^([:space:]])/\1\2/g' \
+  -e 's/((constant|device)[[:space:]]+(const[[:space:]]+)?)bool([234])([[:space:]]*[&*])/\1::metal::__pd_bool\4\5/g' \
   -e ':f' -e 's/(^|[^[:alnum:]_.])([0-9]+\.[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?([^[:alnum:]_.]|$)/\1\2\3f\4/' -e 'tf' \
   "$in" > "$tmp/in.metal"
 front() {
   "$CLANG" -x clcpp -cl-std=clc++2021 -cl-no-stdinc -target spirv64 -Xclang -cl-ext=-cl_khr_fp64,-__opencl_c_fp64 \
     $math -cl-single-precision-constant -ffp-contract=off -fplugin="$PLUGIN" -I"$inc" "$@" -O0 \
     -Xclang -disable-O0-optnone -S -emit-llvm -Wno-ignored-attributes -Wno-unknown-attributes \
-    -Wno-unused-command-line-argument -Wno-duplicate-decl-specifier -fdiagnostics-print-source-range-info \
+    -fno-strict-return -Wno-unused-command-line-argument -Wno-duplicate-decl-specifier -fdiagnostics-print-source-range-info \
     -fno-crash-diagnostics "$tmp/in.metal" -o "$tmp/front.ll" 2> "$tmp/err"
 }
 # what clang rejects and MSL takes, fixed at the place each error names and compiled again:

@@ -71,11 +71,28 @@ enum {
   PD_FMT_R32I = 52,
   PD_FMT_RG32I = 53,
   PD_FMT_RGBA32I = 54,
-  // ASTC 4x4, 16 bytes a block: only a GPU that decodes it takes these (no CPU decoder)
+  // ASTC 4x4, 16 bytes a block
   PD_FMT_ASTC_4X4 = 55,
   PD_FMT_ASTC_4X4_SRGB = 56,
   // the stencil of a DEPTH32F_S8 texture, as integers
   PD_FMT_X32_S8 = 57,
+  PD_FMT_R8S = 58,
+  PD_FMT_RG8S = 59,
+  PD_FMT_RGBA8S = 60,
+  PD_FMT_R16S = 61,
+  PD_FMT_RG16S = 62,
+  PD_FMT_RGBA16S = 63,
+  // packed floats: 11, 11 and 10 bits, and three 9 bit mantissas with one exponent
+  PD_FMT_RG11B10F = 64,
+  PD_FMT_RGB9E5 = 65,
+  // 16 bit colours, named as Metal does: red is on top, except in BGR5A1, whose alpha is
+  PD_FMT_B5G6R5 = 66,
+  PD_FMT_A1BGR5 = 67,
+  PD_FMT_ABGR4 = 68,
+  PD_FMT_BGR5A1 = 69,
+  PD_FMT_RGB10A2UI = 70,
+  PD_FMT_R8_SRGB = 71,
+  PD_FMT_RG8_SRGB = 72,
   PD_FMT_COUNT
 };
 
@@ -103,6 +120,15 @@ struct PDTex {
 struct PDSampler {
   uint32_t magic, flags;
 };
+
+// border is a MTLSamplerBorderColor
+struct pd_samp_extra {
+  uint32_t border, anisotropy;
+  float lodMin, lodMax;
+};
+// the flags bits that stand for this state, and the state of a flags word
+uint32_t pd_samp_extra_bits(const struct pd_samp_extra *e);
+const struct pd_samp_extra *pd_samp_extra_of(uint32_t flags);
 
 // half conversions run per lane of every pixel: inline. A float narrows by truncating its mantissa
 static inline float half_to_float(uint16_t h) {
@@ -218,6 +244,9 @@ enum {
   PD_LOD_INT = 0x800,
   PD_LOD_COMP_SHIFT = 12,
 };
+// the 32 bit texel an atomic works on
+void *pd_tex_word(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s);
+float pd_tex_lod(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t clamped);
 void pd_sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
                     uint32_t mode, float lod, const float *g, float ref, float *out);
 // fragments with mipmapped textures run the derivative passes: implicit lods take them then

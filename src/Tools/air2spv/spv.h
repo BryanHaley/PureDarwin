@@ -53,6 +53,7 @@ uint32_t spv_t_bool(struct spv *s);
 uint32_t spv_t_uint(struct spv *s);
 uint32_t spv_t_int(struct spv *s);
 uint32_t spv_t_float(struct spv *s);
+uint32_t spv_t_double(struct spv *s);
 uint32_t spv_t_vec(struct spv *s, uint32_t elem, unsigned n);
 uint32_t spv_t_ptr(struct spv *s, SpvStorageClass sc, uint32_t t);
 uint32_t spv_t_fn(struct spv *s, uint32_t ret);

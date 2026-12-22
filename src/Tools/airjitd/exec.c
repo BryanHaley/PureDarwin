@@ -114,8 +114,10 @@ static void before_cpu_draw(const struct PDDrawRequest *r) {
   pd_vk_sync(target.off, attachment_span(x, 0, &target));
   sync_textures(r->ftex, x ? x->ftexLayout : 0, PD_DRAW_TEXS);
   for (unsigned i = 1; i < PD_DRAW_RTS; i++) {
-    if (r->rt[i].w)
-      pd_vk_sync(r->rt[i].off, attachment_span(x, i, &r->rt[i]));
+    const struct PDDrawTex *t = pd_draw_rt(r, i);
+
+    if (t)
+      pd_vk_sync(t->off, attachment_span(x, i, t));
   }
   if (x) {
     sync_textures(x->vtex, x->vtexLayout, PD_DRAW_TEXS);
@@ -159,8 +161,16 @@ static void after_cpu_draw(const struct PDDrawRequest *r) {
   }
   pd_vk_dirty(t.off, attachment_span(x, 0, &t));
   for (unsigned k = 1; k < PD_DRAW_RTS; k++) {
-    if (r->rt[k].w)
-      pd_vk_dirty(r->rt[k].off, attachment_span(x, k, &r->rt[k]));
+    const struct PDDrawTex *t = pd_draw_rt(r, k);
+
+    if (t)
+      pd_vk_dirty(t->off, attachment_span(x, k, t));
+  }
+  for (unsigned k = 0; k < PD_DRAW_TEXS; k++) {
+    if (pd_stage(r->ffn)->writesTextures)
+      dirty_tex(&r->ftex[k], x ? &x->ftexLayout[k] : 0);
+    if (x && pd_stage(r->vfn)->writesTextures)
+      dirty_tex(&x->vtex[k], &x->vtexLayout[k]);
   }
   if (x && x->depth.w)
     pd_vk_dirty(x->depth.off, attachment_span(x, PD_DRAW_RTS, &x->depth));

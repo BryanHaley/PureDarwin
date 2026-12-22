@@ -222,6 +222,14 @@ namespace IndiumPD {
 		{ Indium::PixelFormat::RG32Sint, 53, 8 },        { Indium::PixelFormat::RGBA32Sint, 54, 16 },
 		// ASTC 4x4: bytes per 4x4 block, as the BC formats (airjitd/texture.h 55-56)
 		{ Indium::PixelFormat::ASTC_4x4_LDR, 55, 16 },   { Indium::PixelFormat::ASTC_4x4_sRGB, 56, 16 },
+		{ Indium::PixelFormat::R8Snorm, 58, 1 },         { Indium::PixelFormat::RG8Snorm, 59, 2 },
+		{ Indium::PixelFormat::RGBA8Snorm, 60, 4 },      { Indium::PixelFormat::R16Snorm, 61, 2 },
+		{ Indium::PixelFormat::RG16Snorm, 62, 4 },       { Indium::PixelFormat::RGBA16Snorm, 63, 8 },
+		{ Indium::PixelFormat::RG11B10Float, 64, 4 },    { Indium::PixelFormat::RGB9E5Float, 65, 4 },
+		{ Indium::PixelFormat::B5G6R5Unorm, 66, 2 },     { Indium::PixelFormat::A1BGR5Unorm, 67, 2 },
+		{ Indium::PixelFormat::ABGR4Unorm, 68, 2 },      { Indium::PixelFormat::BGR5A1Unorm, 69, 2 },
+		{ Indium::PixelFormat::RGB10A2Uint, 70, 4 },     { Indium::PixelFormat::R8Unorm_sRGB, 71, 1 },
+		{ Indium::PixelFormat::RG8Unorm_sRGB, 72, 2 },
 	};
 
 	int pdFormat(Indium::PixelFormat format) {
@@ -558,6 +566,7 @@ namespace IndiumPD {
 		         (d.magFilter == Indium::SamplerMinMagFilter::Linear ? 4u : 0) | (uint32_t)d.sAddressMode << 8 |
 		         (uint32_t)d.tAddressMode << 12 | (uint32_t)d.rAddressMode << 16 | (uint32_t)d.mipFilter << 4 |
 		         (d.normalizedCoordinates ? 0x80000000u : 0) | ((uint32_t)d.compareFunction + 1) << 20 | PD_SAMP_VALID;
+		_flags |= pdmtl_sampler_extra((uint32_t)d.borderColor, (uint32_t)std::max<size_t>(d.maxAnisotropy, 1), d.lodMinClamp, d.lodMaxClamp);
 		if (getenv("PD_INDIUM_TRACE")) {
 			static int shown;
 
@@ -683,9 +692,8 @@ namespace IndiumPD {
 			return s | 15u << 28;
 		auto &c = _desc.colorAttachments[i];
 		s |= (uint32_t)c.writeMask << 28;
-		// dual-source factors have no packed form: those attachments store unblended
-		if (c.blendingEnabled && (size_t)c.sourceRGBBlendFactor <= 14 && (size_t)c.destinationRGBBlendFactor <= 14 &&
-		    (size_t)c.sourceAlphaBlendFactor <= 14 && (size_t)c.destinationAlphaBlendFactor <= 14) {
+		if (c.blendingEnabled && (size_t)c.sourceRGBBlendFactor <= 18 && (size_t)c.destinationRGBBlendFactor <= 18 &&
+		    (size_t)c.sourceAlphaBlendFactor <= 18 && (size_t)c.destinationAlphaBlendFactor <= 18) {
 			s |= 2u | (uint32_t)c.sourceRGBBlendFactor << 2 | (uint32_t)c.destinationRGBBlendFactor << 7;
 			s |= (uint32_t)c.sourceAlphaBlendFactor << 12 | (uint32_t)c.destinationAlphaBlendFactor << 17;
 			s |= (uint32_t)c.rgbBlendOperation << 22 | (uint32_t)c.alphaBlendOperation << 25;

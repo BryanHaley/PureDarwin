@@ -62,6 +62,8 @@ struct pd_draw {
   int lod;
   uint8_t args[PD_ARG_BYTES] __attribute__((aligned(16))), out[PD_OUT_BYTES] __attribute__((aligned(16)));
   float vpos[3][4], vvar[3][PD_MAX_VARYINGS];
+  // varyings every pixel takes from the primitive's first vertex
+  uint8_t vflat[PD_MAX_VARYINGS];
   // a vertex's clip distances, point size, layer and viewport
   float vclip[3][PD_MAX_CLIPS], vsize[3];
   unsigned vlayer[3], vvp[3], nclip;
@@ -293,8 +295,9 @@ static int fetch_attribute(struct pd_draw *d, unsigned slot, uint32_t vid, uint3
   }
   idx = l->step == 0 ? 0 : l->step == 2 ? d->x->baseInstance + (inst - d->x->baseInstance) / (l->rate ? l->rate : 1) : vid;
   addr = idx * l->stride + at->offset;
+  // past the buffer's end reads zeros
   if (addr + pd_vertex_bytes(at->format) > b->size)
-    return PD_ERR_OUT_OF_RANGE;
+    return 0;
   pd_vertex_lanes(at->format, d->base + b->off + addr, f, u);
 
   for (k = 0; k < n; k++) {
@@ -305,6 +308,9 @@ static int fetch_attribute(struct pd_draw *d, unsigned slot, uint32_t vid, uint3
   }
   return 0;
 }
+
+// a lane alone in its simdgroup
+static const uint32_t simd_width = 32;
 
 // vertex params: air.buffer(location N) is bound buffer N of this stage, vertex_id the index
 static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned t) {
@@ -336,6 +342,11 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
       continue;
     }
 
+    if (vs->pkind[i] == PK_SIMD_WIDTH) {
+      memcpy(arg_slot(d, i), &simd_width, 4);
+      continue;
+    }
+
     if (vs->pkind[i] == PK_VERTEX_INPUT) {
       if ((rc = fetch_attribute(d, i, vid, iid)))
         return rc;
@@ -345,12 +356,16 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
     // the vertex stage's own textures and samplers, when the request has them
     if (vs->pkind[i] == PK_TEXTURE && d->x) {
       unsigned loc = vs->ploc[i];
-      put_ptr(arg_slot(d, i), loc < PD_DRAW_TEXS && d->vtexs[loc].data ? &d->vtexs[loc] : 0);
+      if (loc + vs->pcount[i] > PD_DRAW_TEXS)
+        return PD_ERR_BAD_FUNCTION;
+      put_ptr(arg_slot(d, i), vs->pcount[i] > 1 || d->vtexs[loc].data ? &d->vtexs[loc] : 0);
       continue;
     }
 
     if (vs->pkind[i] == PK_SAMPLER && d->x) {
-      put_ptr(arg_slot(d, i), &d->vsamp[vs->ploc[i] < PD_DRAW_TEXS ? vs->ploc[i] : 0]);
+      if (vs->ploc[i] + vs->pcount[i] > PD_DRAW_TEXS)
+        return PD_ERR_BAD_FUNCTION;
+      put_ptr(arg_slot(d, i), &d->vsamp[vs->ploc[i]]);
       continue;
     }
 
@@ -390,11 +405,20 @@ static int shade_vertex(struct pd_draw *d, uint32_t vid, uint32_t iid, unsigned 
   }
 
   {
-    unsigned at = 0, k;
+    unsigned at = 0, k, var = 4;
     float v[16];
 
     d->vsize[t] = 1, d->vlayer[t] = d->vvp[t] = d->nclip = 0;
     for (i = 0; i < vs->nelems; at += vs->elemBytes[i], i++) {
+      if (!vs->elemSkip[i] && i != vs->elemPos) {
+        // integers go to the fragment stage as their bits
+        for (k = 0; k < vs->elemCount[i] && vs->elemInt[i]; k++) {
+          uint32_t bits = 0;
+          memcpy(&bits, d->out + at + k * vs->elemInt[i], vs->elemInt[i] < 4 ? vs->elemInt[i] : 4);
+          memcpy(&vals[var + k], &bits, 4);
+        }
+        var += vs->elemCount[i];
+      }
       if (vs->elemSkip[i] < PD_SKIP_POINT_SIZE)
         continue;
       pd_unpack_elem(vs, i, d->out + at, v);
@@ -534,6 +558,7 @@ static void link_varyings(struct pd_draw *d) {
     off += vs->elemCount[i];
   }
   used[vs->elemPos < PD_MAX_RESULTS ? vs->elemPos : 0] = 1;
+  memset(d->vflat, 0, sizeof(d->vflat));
 
   for (slot = 0; slot < fs->nparams && slot < PD_MAX_PARAMS; slot++) {
     struct pd_fin *b = &d->fin[slot];
@@ -567,7 +592,9 @@ static void link_varyings(struct pd_draw *d) {
     if (lanes > vs->elemCount[e])
       lanes = vs->elemCount[e];
     b->count = (uint8_t)(lanes < fs->pcount[slot] ? lanes : fs->pcount[slot]);
-    b->interp = fs->pinterp[slot];
+    b->interp = fs->pint[slot] ? PD_INTERP_FLAT : fs->pinterp[slot];
+    if (b->interp == PD_INTERP_FLAT)
+      memset(d->vflat + b->at, 1, b->count);
   }
 }
 
@@ -588,6 +615,11 @@ static const uint8_t *sample_at(const struct pd_draw *d, unsigned s) {
   return sample_pos[d->samples > 2 ? 2 : d->samples - 1][s];
 }
 
+// layers past the pass's last draw into layer 0
+static unsigned target_layer(const struct pd_draw *d, const struct pd_tri *t) {
+  return t->layer < d->nlayers ? t->layer : 0;
+}
+
 // where the current sample of attachment k starts (4: depth), from the attachment's first byte
 static size_t plane(const struct pd_draw *d, unsigned k, unsigned layer, unsigned sample) {
   return pd_draw_ext_full(d->x) ? (size_t)layer * d->x->layerBytes[k] + (size_t)sample * d->x->sampleBytes[k] : 0;
@@ -600,19 +632,30 @@ static uint8_t *frag_slot(struct pd_frag *f, unsigned i) {
   return f->args + i * PD_ARG_SLOT;
 }
 
+static void put_varying(struct pd_frag *f, unsigned slot, unsigned c, float v) {
+  unsigned w = f->d->fs->pwidth[slot];
+
+  if (f->d->fs->pint[slot])
+    memcpy(frag_slot(f, slot) + c * w, &v, w < 4 ? w : 4);
+  else
+    put_lane(frag_slot(f, slot), c, w == 2, v);
+}
+
 // framebuffer fetch: the target's colour at (x, y) in the parameter's lane type
 static void put_dest(struct pd_frag *f, unsigned slot, int x, int y) {
   const struct StageInfo *fs = f->d->fs;
   const struct PDDrawRequest *r = f->d->r;
-  unsigned c, loc = fs->ploc[slot], fmt = loc == 0 ? r->tfmt : loc < 4 ? r->rt[loc].fmt : 0;
+  unsigned c, loc = fs->ploc[slot];
+  const struct PDDrawTex *t = loc > 0 && loc < PD_DRAW_RTS ? pd_draw_rt(r, loc) : 0;
+  unsigned fmt = loc == 0 ? r->tfmt : t ? t->fmt : 0;
   const uint8_t *px = 0;
   uint32_t bits[4];
   float dst[4] = { 0 };
 
   if (loc == 0)
     px = pd_texel_addr(f->d->target + plane(f->d, 0, f->layer, f->sample), r->tbpr, fmt, x, y);
-  else if (loc < 4 && r->rt[loc].w && (uint32_t)x < r->rt[loc].w && (uint32_t)y < r->rt[loc].h)
-    px = pd_texel_addr(f->d->base + r->rt[loc].off + plane(f->d, loc, f->layer, f->sample), r->rt[loc].bpr, fmt, x, y);
+  else if (t && (uint32_t)x < t->w && (uint32_t)y < t->h)
+    px = pd_texel_addr(f->d->base + t->off + plane(f->d, loc, f->layer, f->sample), t->bpr, fmt, x, y);
 
   memset(frag_slot(f, slot), 0, PD_ARG_SLOT);
   if (px && fs->pint[slot]) {
@@ -662,6 +705,9 @@ static void prepare_fragment(struct pd_draw *d) {
     case PK_PRIMITIVE_ID:
       d->fslots[d->nfslots++] = (uint8_t)slot;
       continue;
+    case PK_SIMD_WIDTH:
+      memcpy(d->ftmpl + slot * PD_ARG_SLOT, &simd_width, 4);
+      continue;
     case PK_BUFFER:
       p = bound_buffer(d, d->r->fbuf, loc);
       if (!p && !d->ferr)
@@ -670,10 +716,14 @@ static void prepare_fragment(struct pd_draw *d) {
     case PK_TEXTURE:
       // a slot the encoder left empty reads as zeros, as on the GPU: a shader may sample it on a path
       // this draw never takes
-      p = loc < PD_DRAW_TEXS && d->texs[loc].data ? &d->texs[loc] : &unbound_tex;
+      p = loc + fs->pcount[slot] <= PD_DRAW_TEXS && (fs->pcount[slot] > 1 || d->texs[loc].data) ? &d->texs[loc] : &unbound_tex;
+      if (loc + fs->pcount[slot] > PD_DRAW_TEXS && fs->pcount[slot] > 1)
+        d->ferr = PD_ERR_BAD_FUNCTION;
       break;
     case PK_SAMPLER:
-      p = &d->samp[loc < PD_DRAW_TEXS ? loc : 0];
+      p = &d->samp[loc + fs->pcount[slot] <= PD_DRAW_TEXS ? loc : 0];
+      if (loc + fs->pcount[slot] > PD_DRAW_TEXS)
+        d->ferr = PD_ERR_BAD_FUNCTION;
       break;
     default:
       continue;
@@ -681,6 +731,12 @@ static void prepare_fragment(struct pd_draw *d) {
 
     put_ptr(d->ftmpl + slot * PD_ARG_SLOT, p);
   }
+}
+
+static __thread float frag_info[3];
+
+float pd_frag_info(uint32_t which) {
+  return frag_info[which < 3 ? which : 0];
 }
 
 // the per-pixel slots on top of the template already in f->args
@@ -692,6 +748,12 @@ static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const double
   if (d->ferr) {
     logmsg("AIRJITD: fragment buffer %u not bound", d->ferr_loc);
     return d->ferr;
+  }
+
+  frag_info[0] = in[3], frag_info[1] = frag_info[2] = 0.5f;
+  if (d->samples > 1 && f->cover != (1u << d->samples) - 1) {
+    const uint8_t *at = sample_at(d, (unsigned)__builtin_ctz(f->cover));
+    frag_info[1] = at[0] / 16.0f, frag_info[2] = at[1] / 16.0f;
   }
 
   for (i = 0; i < d->nfslots; i++) {
@@ -710,12 +772,12 @@ static int bind_fragment(struct pd_frag *f, const struct pd_tri *t, const double
 
         barycentric(t, in[0] + at[0] / 16.0f - 0.5f, in[1] + at[1] / 16.0f - 0.5f, q);
         for (c = 0; c < b->count; c++) {
-          put_lane(frag_slot(f, slot), c, fs->pwidth[slot] == 2, varying_at(t, q, b->at + c, b->interp));
+          put_varying(f, slot, c, varying_at(t, q, b->at + c, b->interp));
         }
         break;
       }
       for (c = 0; c < b->count; c++) {
-        put_lane(frag_slot(f, slot), c, fs->pwidth[slot] == 2, varying(t, u, in, b->at + c, b->interp));
+        put_varying(f, slot, c, varying(t, u, in, b->at + c, b->interp));
       }
       break;
     case PK_DEST:
@@ -834,7 +896,7 @@ static int alpha_one(const struct pd_draw *d) {
   return pd_draw_ext_full(d->x) && (d->x->alpha & PD_ALPHA_ONE);
 }
 
-// outputs for attachments 1-3 are stored as they are, no blending
+// the outputs for the attachments after the first
 static void write_attachments(struct pd_frag *f, int x, int y, const float *all) {
   const struct StageInfo *fs = f->d->fs;
   const struct PDDrawRequest *r = f->d->r;
@@ -842,13 +904,15 @@ static void write_attachments(struct pd_frag *f, int x, int y, const float *all)
 
   for (i = 0; i < fs->nelems; off += fs->elemBytes[i], i++) {
     unsigned rt = fs->elemRT[i], n = fs->elemCount[i] < 4 ? fs->elemCount[i] : 4;
+    const struct PDDrawTex *t = rt > 0 && rt < PD_DRAW_RTS ? pd_draw_rt(r, rt) : 0;
 
-    if (rt > 0 && rt < 4 && r->rt[rt].w && (uint32_t)x < r->rt[rt].w && (uint32_t)y < r->rt[rt].h) {
-      uint8_t *px = pd_texel_addr(f->d->base + r->rt[rt].off + plane(f->d, rt, f->layer, f->sample), r->rt[rt].bpr, r->rt[rt].fmt, x, y);
+    if (t && (uint32_t)x < t->w && (uint32_t)y < t->h) {
+      uint32_t blend = pd_draw_rt_blend(r, rt);
+      uint8_t *px = pd_texel_addr(f->d->base + t->off + plane(f->d, rt, f->layer, f->sample), t->bpr, t->fmt, x, y);
       float col[4];
 
-      if (fs->elemInt[i] && pd_fmt_is_int(r->rt[rt].fmt)) {
-        store_integer(fs, i, f->out + off, r->rt[rt].fmt, r->rtBlend[rt], px);
+      if (fs->elemInt[i] && pd_fmt_is_int(t->fmt)) {
+        store_integer(fs, i, f->out + off, t->fmt, blend, px);
         at += fs->elemCount[i];
         continue;
       }
@@ -858,14 +922,14 @@ static void write_attachments(struct pd_frag *f, int x, int y, const float *all)
         col[3] = 1;
 
       // coverage and layers accumulate through their own blend states
-      if (r->rtBlend[rt] && !pd_fmt_is_int(r->rt[rt].fmt) && pd_blend_needs_dest(r->rtBlend[rt], col)) {
+      if (blend && !pd_fmt_is_int(t->fmt) && pd_blend_needs_dest(blend, col)) {
         float cur[4];
 
-        pd_texel_load(r->rt[rt].fmt, px, cur);
-        pd_blend_pixel(r->rtBlend[rt], col, cur);
+        pd_texel_load(t->fmt, px, cur);
+        pd_blend_pixel(blend, col, col, cur);
       }
 
-      pd_texel_store(r->rt[rt].fmt, px, col);
+      pd_texel_store(t->fmt, px, col);
     }
 
     at += fs->elemCount[i];
@@ -929,9 +993,16 @@ static int write_fragment(struct pd_frag *f, int x, int y, const float *in) {
 
   // a shader that read the destination blended itself
   if (!f->d->fs->readsDest && !pd_fmt_is_int(r->tfmt) && pd_blend_needs_dest(r->blend, col)) {
-    float cur[4];
+    float cur[4], s1[4];
+    unsigned k;
+
+    for (i = 0, at = 0; i < fs->nelems && fs->elemRT[i] != PD_RT_SRC1; at += fs->elemCount[i], i++) {
+    }
+    for (k = 0; k < 4; k++) {
+      s1[k] = i < fs->nelems && k < fs->elemCount[i] ? all[at + k] : 0;
+    }
     pd_texel_load(r->tfmt, dst, cur);
-    pd_blend_pixel(r->blend, col, cur);
+    pd_blend_pixel(r->blend, col, s1, cur);
   }
 
   pd_texel_store(r->tfmt, dst, col);
@@ -980,8 +1051,8 @@ static float frag_depth(const struct pd_draw *d, const struct pd_tri *t, float p
 // the stencil operations and the depth write happen too. Nonzero when the fragment passes
 static int zs_test(struct pd_draw *d, const struct pd_tri *t, int x, int y, unsigned sample, float z, int wrote, int apply) {
   const struct PDDrawExt *e = d->x;
-  uint8_t *px = d->zs + plane(d, PD_DRAW_RTS, t->layer, sample) + (uint64_t)y * d->zbpr + (uint64_t)x * tex_bpp(d->zfmt);
-  uint8_t *spx = !d->ss ? px : d->ss + (size_t)t->layer * e->stencilLayerBytes + (size_t)sample * e->stencilSampleBytes +
+  uint8_t *px = d->zs + plane(d, PD_DRAW_RTS, target_layer(d, t), sample) + (uint64_t)y * d->zbpr + (uint64_t)x * tex_bpp(d->zfmt);
+  uint8_t *spx = !d->ss ? px : d->ss + (size_t)target_layer(d, t) * e->stencilLayerBytes + (size_t)sample * e->stencilSampleBytes +
                                    (uint64_t)y * d->sbpr + (uint64_t)x;
   unsigned sfmt = d->ss ? PD_FMT_STENCIL8 : d->zfmt;
   const double *vp = d->viewport[t->vp];
@@ -1078,7 +1149,7 @@ static int raster_rows(struct pd_frag *f, const struct pd_tri *t, int x0, int x1
   int x, y, rc;
   float z[4] = { 0 };
 
-  f->layer = t->layer;
+  f->layer = target_layer(d, t);
   for (y = y0; y < y1; y++) {
     for (x = x0; x < x1; x++) {
       float in[4 + PD_MAX_VARYINGS];
@@ -1106,7 +1177,7 @@ static int raster_rows(struct pd_frag *f, const struct pd_tri *t, int x0, int x1
         if (d->zs) {
           const uint8_t *at = sample_at(d, s);
           z[s] = frag_depth(d, t, x + at[0] / 16.0f, y + at[1] / 16.0f);
-          if (!d->fs->writesDepth && !d->fs->writesStencil && !zs_test(d, t, x, y, s, z[s], -1, 0))
+          if (!d->fs->writesDepth && !d->fs->writesStencil && !zs_test(d, t, x, y, s, z[s], -1, d->fs->early))
             continue;
         }
         live |= 1u << s;
@@ -1130,7 +1201,7 @@ static int raster_rows(struct pd_frag *f, const struct pd_tri *t, int x0, int x1
         run &= output_mask(f) & all;
         for (; run; run &= run - 1) {
           f->sample = s = (unsigned)__builtin_ctz(run);
-          if (d->zs && !zs_test(d, t, x, y, s, written_depth(f, z[s]), d->fs->writesStencil ? *written(f, PD_RT_STENCIL) : -1, 1))
+          if (d->zs && !d->fs->early && !zs_test(d, t, x, y, s, written_depth(f, z[s]), d->fs->writesStencil ? *written(f, PD_RT_STENCIL) : -1, 1))
             continue;
           f->visible++;
           if ((rc = write_fragment(f, x, y, in)))
@@ -1417,12 +1488,20 @@ struct pd_cvert {
   float pos[4], var[PD_MAX_VARYINGS], clip[PD_MAX_CLIPS];
 };
 
+static void keep_flat(const struct pd_draw *d, float *var, const float *first) {
+  for (unsigned i = 0; i < PD_MAX_VARYINGS; i++) {
+    if (d->vflat[i])
+      var[i] = first[i];
+  }
+}
+
 // metal clips to 0 <= z <= w (unless depth clamps) and w > 0: a triangle partly outside becomes the fan of
 // its clipped polygon, varyings interpolated in clip space. Then to clip distances of 0 and more
 static int clip_triangle(struct pd_draw *d, uint32_t index) {
   struct pd_cvert in[3 + 3 + PD_MAX_CLIPS], out[3 + 3 + PD_MAX_CLIPS];
   unsigned n = 3, i, k, plane, m, nv = d->nvar;
   int clamp = d->x && (d->x->raster & PD_RASTER_CLAMP), all = 1;
+  float first[PD_MAX_VARYINGS];
 
   for (i = 0; i < 3; i++) {
     float z = d->vpos[i][2], w = d->vpos[i][3];
@@ -1435,6 +1514,7 @@ static int clip_triangle(struct pd_draw *d, uint32_t index) {
   if (all)
     return setup_triangle(d, index);
 
+  memcpy(first, d->vvar[0], sizeof(first));
   for (i = 0; i < 3; i++) {
     memcpy(in[i].pos, d->vpos[i], 16);
     memcpy(in[i].var, d->vvar[i], sizeof(in[i].var));
@@ -1481,6 +1561,7 @@ static int clip_triangle(struct pd_draw *d, uint32_t index) {
       memcpy(d->vpos[k], in[v[k]].pos, 16);
       memcpy(d->vvar[k], in[v[k]].var, sizeof(d->vvar[k]));
     }
+    keep_flat(d, d->vvar[0], first);
     if ((rc = setup_triangle(d, index)))
       return rc;
   }
@@ -1588,6 +1669,7 @@ static int setup_point_or_line(struct pd_draw *d, uint32_t index, int line) {
     for (i = 0; i < PD_MAX_VARYINGS; i++) {
       var[i] = va[i] + (vb[i] - va[i]) * tt;
     }
+    keep_flat(d, var, va);
     for (i = 0; i < d->nclip; i++) {
       clip[i] = d->vclip[0][i] + (d->vclip[1][i] - d->vclip[0][i]) * tt;
     }
@@ -1600,6 +1682,33 @@ static int setup_point_or_line(struct pd_draw *d, uint32_t index, int line) {
       return rc;
   }
 
+  return 0;
+}
+
+// MTLTriangleFillModeLines: the triangle's three edges, unless it is culled
+static int wire_triangle(struct pd_draw *d, uint32_t index) {
+  float pos[3][4], var[3][PD_MAX_VARYINGS], clip[3][PD_MAX_CLIPS];
+  struct pd_tri t;
+  unsigned i;
+  int rc, front;
+
+  project(d, &t);
+  front = (t.area > 0) != d->ccw;
+  if (t.area == 0 || (d->cull == 1 && front) || (d->cull == 2 && !front))
+    return 0;
+  memcpy(pos, d->vpos, sizeof(pos)), memcpy(var, d->vvar, sizeof(var)), memcpy(clip, d->vclip, sizeof(clip));
+  for (i = 0; i < 3; i++) {
+    unsigned k, v[2] = { i, (i + 1) % 3 };
+
+    for (k = 0; k < 2; k++) {
+      memcpy(d->vpos[k], pos[v[k]], sizeof(pos[0]));
+      memcpy(d->vvar[k], var[v[k]], sizeof(var[0]));
+      memcpy(d->vclip[k], clip[v[k]], sizeof(clip[0]));
+    }
+    keep_flat(d, d->vvar[0], var[0]);
+    if ((rc = setup_point_or_line(d, index, 1)))
+      return rc;
+  }
   return 0;
 }
 
@@ -1756,10 +1865,10 @@ static int setup_draw(struct pd_draw *d) {
 
       // the first vertex picks the primitive's layer and viewport
       d->prim = tri / step, d->layer = d->vlayer[0], d->vp = d->vvp[0] < d->nviewports ? d->vvp[0] : 0;
-      if (d->layer >= d->nlayers)
-        continue;
 
-      if (nv == 3) {
+      if (nv == 3 && d->x && (d->x->raster & PD_RASTER_SET) && (d->x->raster & PD_RASTER_LINES)) {
+        rc = wire_triangle(d, tri);
+      } else if (nv == 3) {
         d->culling = d->x && (d->x->raster & PD_RASTER_SET);
         rc = d->x ? clip_triangle(d, tri) : setup_triangle(d, tri);
         d->culling = 0;

@@ -5,7 +5,7 @@
 
 float pd_blend_constant[4];
 
-static float blend_factor(unsigned f, const float *s, const float *d, int c) {
+static float blend_factor(unsigned f, const float *s, const float *s1, const float *d, int c) {
   switch (f) {
   case PD_BF_ZERO:
     return 0;
@@ -37,6 +37,14 @@ static float blend_factor(unsigned f, const float *s, const float *d, int c) {
     return pd_blend_constant[3];
   case PD_BF_ONE_MINUS_BLEND_ALPHA:
     return 1 - pd_blend_constant[3];
+  case PD_BF_SRC1_COLOR:
+    return s1[c];
+  case PD_BF_ONE_MINUS_SRC1_COLOR:
+    return 1 - s1[c];
+  case PD_BF_SRC1_ALPHA:
+    return s1[3];
+  case PD_BF_ONE_MINUS_SRC1_ALPHA:
+    return 1 - s1[3];
   default:
     return 1;
   }
@@ -57,18 +65,18 @@ static float blend_op(unsigned op, float a, float b, float sv, float dv) {
   }
 }
 
-static void blend_fixed(uint32_t st, float *s, const float *d) {
+static void blend_fixed(uint32_t st, float *s, const float *s1, const float *d) {
   unsigned srgb = PD_BLEND_SRC_RGB(st), drgb = PD_BLEND_DST_RGB(st);
   unsigned sa = PD_BLEND_SRC_A(st), da = PD_BLEND_DST_A(st);
   unsigned c;
   float o[4];
 
   for (c = 0; c < 3; c++) {
-    o[c] = blend_op(PD_BLEND_OP_RGB(st), s[c] * blend_factor(srgb, s, d, c), d[c] * blend_factor(drgb, s, d, c), s[c],
+    o[c] = blend_op(PD_BLEND_OP_RGB(st), s[c] * blend_factor(srgb, s, s1, d, c), d[c] * blend_factor(drgb, s, s1, d, c), s[c],
                     d[c]);
   }
 
-  o[3] = blend_op(PD_BLEND_OP_A(st), s[3] * blend_factor(sa, s, d, 3), d[3] * blend_factor(da, s, d, 3), s[3], d[3]);
+  o[3] = blend_op(PD_BLEND_OP_A(st), s[3] * blend_factor(sa, s, s1, d, 3), d[3] * blend_factor(da, s, s1, d, 3), s[3], d[3]);
 
   for (c = 0; c < 4; c++) {
     s[c] = o[c];
@@ -82,7 +90,7 @@ int pd_blend_needs_dest(uint32_t st, const float *col) {
   return (st & PD_BLEND_ENABLED) || PD_BLEND_MASK(st) != PD_MASK_ALL;
 }
 
-void pd_blend_pixel(uint32_t st, float *col, const float *d) {
+void pd_blend_pixel(uint32_t st, float *col, const float *s1, const float *d) {
   unsigned k;
 
   // unknown state: premultiplied source over, what the compositor's layers expect
@@ -95,7 +103,7 @@ void pd_blend_pixel(uint32_t st, float *col, const float *d) {
   }
 
   if (st & PD_BLEND_ENABLED)
-    blend_fixed(st, col, d);
+    blend_fixed(st, col, s1, d);
 
   for (k = 0; k < 4; k++) {
     if (!(PD_BLEND_MASK(st) & (PD_MASK_RED >> k)))

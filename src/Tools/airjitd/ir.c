@@ -73,6 +73,7 @@ static const struct {
   { "write_texture_", 1, IR_TEX_WRITE },
   { "get_read_sampler", 0, IR_READ_SAMPLER },
   { "get_num_samples", 0, IR_TEX_QUERY },
+  { "get_frag_", 1, IR_TEX_QUERY },
   { "mem_barrier", 0, IR_MEM_BARRIER },
   { "quad_shuffle", 1, IR_QUAD },
   { "quad_broadcast", 0, IR_QUAD },

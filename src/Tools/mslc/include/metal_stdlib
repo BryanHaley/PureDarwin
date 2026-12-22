@@ -190,11 +190,14 @@ template <class V, class... A> inline V __pd_make(A... a) {
   }
 }
 
-// a scalar operand mslc.sh wrapped: converted to the vector's element type, as MSL does
 // a copy without an address space, for the operand mslc.sh wraps
 template <class T> inline T __pd_rv(const T &x) {
   return x;
 }
+template <class T> inline T __pd_rv(const __private T &x) {
+  return x;
+}
+// a scalar operand mslc.sh wrapped: converted to the vector's element type, as MSL does
 template <class U> struct __pd_swt {
   U v;
 };
@@ -2345,11 +2348,54 @@ inline float2 get_sample_position(uint i) {
   }
 }
 
+// a fragment input read at a place the shader picks. mslc passes in the value at the pixel's centre
+PD_DERIV float __pd_frag_rhw() __asm__("air.get_frag_rhw");
+PD_DERIV float __pd_frag_centroid_x() __asm__("air.get_frag_centroid_x");
+PD_DERIV float __pd_frag_centroid_y() __asm__("air.get_frag_centroid_y");
+namespace interpolation {
+struct perspective {};
+struct no_perspective {};
+} // namespace interpolation
+template <class T, class P> struct interpolant {
+  T __v;
+  T interpolate_at_center() const { return __v; }
+  // from the pixel's top left corner. The value over w is linear in the window, and so is 1/w
+  T interpolate_at_offset(float2 offset) const {
+    typedef typename __pd_info<T>::elem E;
+    float w = is_same<P, interpolation::perspective>::value ? __pd_frag_rhw() : 1.0f;
+    T n = __v * (E)w;
+    float2 o = offset - 0.5f;
+    n += dfdx(n) * (E)o.x + dfdy(n) * (E)o.y;
+    return n / (E)(w + dfdx(w) * o.x + dfdy(w) * o.y);
+  }
+  T interpolate_at_sample(uint i) const { return interpolate_at_offset(get_sample_position(i)); }
+  T interpolate_at_centroid() const {
+    return interpolate_at_offset((float2)(__pd_frag_centroid_x(), __pd_frag_centroid_y()));
+  }
+};
+
 struct MTLQuadTessellationFactorsHalf {
-  ushort edgeTessellationFactor[4], insideTessellationFactor[2];
+  half edgeTessellationFactor[4], insideTessellationFactor[2];
 };
 struct MTLTriangleTessellationFactorsHalf {
-  ushort edgeTessellationFactor[3], insideTessellationFactor;
+  half edgeTessellationFactor[3], insideTessellationFactor;
+};
+
+// bool vectors in buffers are a byte per lane, mslc puts these behind constant and device references and pointers
+struct alignas(2) __pd_bool2 {
+  bool x, y;
+  operator ::bool2() const { return (::bool2)(-(int)x, -(int)y); }
+  void operator=(::bool2 v) { x = v.x != 0, y = v.y != 0; }
+};
+struct alignas(4) __pd_bool3 {
+  bool x, y, z;
+  operator ::bool3() const { return (::bool3)(-(int)x, -(int)y, -(int)z); }
+  void operator=(::bool3 v) { x = v.x != 0, y = v.y != 0, z = v.z != 0; }
+};
+struct alignas(4) __pd_bool4 {
+  bool x, y, z, w;
+  operator ::bool4() const { return (::bool4)(-(int)x, -(int)y, -(int)z, -(int)w); }
+  void operator=(::bool4 v) { x = v.x != 0, y = v.y != 0, z = v.z != 0, w = v.w != 0; }
 };
 
 } // namespace metal

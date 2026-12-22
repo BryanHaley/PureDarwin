@@ -2022,6 +2022,10 @@ static void attachRemoteLayers(NSView *view, CALayer *parent, CGPoint origin, NS
     [value retain];
     [_layer release];
     _layer=value;
+    // the renderer of the layer this one replaces
+    [_layerContext invalidate];
+    [_layerContext release];
+    _layerContext=nil;
     updateMetalLayer(self);
     return;
    }

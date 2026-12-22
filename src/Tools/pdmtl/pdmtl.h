@@ -106,6 +106,8 @@ struct PDTexLayout;
 size_t pdmtl_handle_bytes(void);
 void pdmtl_tex_handle(void *out, const struct PDDrawTex *t, const struct PDTexLayout *l);
 void pdmtl_sampler_handle(void *out, uint32_t flags);
+// the flags bits for the rest of a sampler's state (PD_SAMP_EXTRA)
+uint32_t pdmtl_sampler_extra(uint32_t border, uint32_t anisotropy, float lodMin, float lodMax);
 int pdmtl_exec_compute(void *req);
 int pdmtl_exec_draw(void *req);
 int pdmtl_exec_tile(void *req);

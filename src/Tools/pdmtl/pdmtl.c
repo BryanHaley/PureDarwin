@@ -900,6 +900,12 @@ void pdmtl_tex_handle(void *out, const struct PDDrawTex *t, const struct PDTexLa
   pd_tex_bind_layout((struct PDTex *)out, arena, t, l);
 }
 
+uint32_t pdmtl_sampler_extra(uint32_t border, uint32_t anisotropy, float lodMin, float lodMax) {
+  struct pd_samp_extra e = { border, anisotropy, lodMin, lodMax };
+
+  return pd_samp_extra_bits(&e);
+}
+
 void pdmtl_sampler_handle(void *out, uint32_t flags) {
   struct PDSampler s = { PD_SAMPLER_MAGIC, flags };
 

@@ -3,6 +3,7 @@
 
 #include "air.h"
 
+#include <float.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -179,6 +180,9 @@ static const struct {
   { "pd_rt_tex_query", (void *)&pd_tex_query },
   { "pd_rt_ms_slice", (void *)&pd_ms_slice },
   { "pd_rt_num_samples", (void *)&pd_num_samples },
+  { "pd_rt_frag_info", (void *)&pd_frag_info },
+  { "pd_rt_tex_lod", (void *)&pd_tex_lod },
+  { "pd_rt_tex_word", (void *)&pd_tex_word },
 };
 
 // a constexpr sampler's AIR state: an i64 (Xcode 13, bit 63 set) or [2 x i64] whose first word holds it
@@ -198,6 +202,8 @@ void air_const_samplers(LLVMModuleRef mod) {
     size_t l = 0;
     const char *n = LLVMGetValueName2(g, &l);
     LLVMValueRef init = LLVMGetInitializer(g), parts[2], ng;
+    struct a2s_sampler_desc d;
+    struct pd_samp_extra e;
     char name[64];
 
     next = LLVMGetNextGlobal(g);
@@ -205,7 +211,9 @@ void air_const_samplers(LLVMModuleRef mod) {
       continue;
 
     parts[0] = LLVMConstInt(i32, PD_SAMPLER_MAGIC, 0);
-    parts[1] = LLVMConstInt(i32, a2s_sampler_flags(const_sampler_state(init)), 0);
+    a2s_sampler_state(const_sampler_state(init), &d);
+    e = (struct pd_samp_extra){ d.border, 1, half_to_float(d.lod_min), d.lod_max == 0x7bff ? FLT_MAX : half_to_float(d.lod_max) };
+    parts[1] = LLVMConstInt(i32, a2s_sampler_flags(const_sampler_state(init)) | pd_samp_extra_bits(&e), 0);
     snprintf(name, sizeof(name), "pd_sampler%.*s", (int)(l - 19), n + 19);
     ng = LLVMAddGlobalInAddressSpace(mod, at, name, LLVMGetPointerAddressSpace(LLVMTypeOf(g)));
     LLVMSetInitializer(ng, LLVMConstArray2(i32, parts, 2));
@@ -683,6 +691,16 @@ static int air_sample(struct air_fn *a) {
     return AIR_SKIP;
 
   air_begin(a);
+  if (!strncmp(a->op, "calculate_", 10)) {
+    LLVMTypeRef qts[4] = { ptr, ptr, ptr, i32 };
+
+    args[0] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 0), ptr, "");
+    args[1] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 1), ptr, "");
+    args[2] = air_lanes_to_mem(a, air_param(a, 2), f32, 3);
+    args[3] = air_int(a, a->op[10] == 'c');
+    a->flags |= AIR_USES_DERIV;
+    return air_return(a, air_call(a, (void *)&pd_tex_lod, f32, qts, args, 4));
+  }
   out = LLVMBuildAlloca(a->b, v4f, "out");
   args[0] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 0), ptr, "");
   args[1] = LLVMBuildAddrSpaceCast(a->b, air_param(a, 1), ptr, "");
@@ -822,6 +840,12 @@ static int air_texture_size(struct air_fn *a) {
   if (!a->np && !strncmp(a->op, "get_num_samples", 15)) {
     air_begin(a);
     return air_return(a, air_call(a, (void *)&pd_num_samples, i32, pts, 0, 0));
+  }
+  // the pixel's 1/w and centroid, for interpolants
+  if (!strncmp(a->op, "get_frag_", 9)) {
+    air_begin(a);
+    args[0] = air_int(a, !strcmp(a->op + 9, "rhw") ? 0 : !strcmp(a->op + 9, "centroid_x") ? 1 : 2);
+    return air_return(a, air_call(a, (void *)&pd_frag_info, air_f32(a), &i32, args, 1));
   }
   if (a->np < 1 || what == PD_ARRAY_LEN(queries))
     return AIR_SKIP;
@@ -1148,6 +1172,8 @@ static int air_pack(struct air_fn *a) {
 static int air_atomic(struct air_fn *a) {
   const char *q = strchr(a->op, '.') + 1, *opn = strchr(q, '.');
   int sgn, flt = 0;
+  // where the parameters after the pointer, or the texel, start
+  unsigned at = 1;
   char op[16];
   size_t ol;
   LLVMValueRef p, v, r;
@@ -1166,6 +1192,16 @@ static int air_atomic(struct air_fn *a) {
 
   air_begin(a);
   p = air_param(a, 0);
+  if (!strncmp(q, "texture_", 8)) {
+    LLVMTypeRef ptr = air_ptr(a), i32 = air_i32(a), pts[4] = { ptr, i32, i32, i32 };
+    LLVMValueRef c = air_param(a, 1), args[4] = { LLVMBuildAddrSpaceCast(a->b, p, ptr, "") };
+    int array = !strncmp(q, "texture_2d_array", 16);
+
+    args[1] = air_as_i32(a, air_lane(a, c, 0)), args[2] = air_as_i32(a, air_lane(a, c, 1));
+    args[3] = array ? air_as_i32(a, air_param(a, 2)) : lane_count(LLVMTypeOf(c)) > 2 ? air_as_i32(a, air_lane(a, c, 2)) : air_int(a, 0);
+    p = air_call(a, (void *)&pd_tex_word, ptr, pts, args, 4);
+    at = array ? 3 : 2;
+  }
 
   if (!strcmp(op, "load")) {
     r = LLVMBuildLoad2(a->b, a->retty, p, "");
@@ -1175,7 +1211,7 @@ static int air_atomic(struct air_fn *a) {
   }
 
   if (!strcmp(op, "store")) {
-    LLVMValueRef st = LLVMBuildStore(a->b, air_param(a, 1), p);
+    LLVMValueRef st = LLVMBuildStore(a->b, air_param(a, at), p);
     LLVMSetOrdering(st, LLVMAtomicOrderingSequentiallyConsistent);
     LLVMSetAlignment(st, 4);
     return air_return(a, NULL);
@@ -1183,7 +1219,7 @@ static int air_atomic(struct air_fn *a) {
 
   if (!strcmp(op, "cmpxchg")) {
     // (ptr, ptr expected, desired, ...) -> i1: the old value goes back to *expected
-    LLVMValueRef ep = air_param(a, 1), exp, des = air_param(a, 2), cx, old, ok;
+    LLVMValueRef ep = air_param(a, at), exp, des = air_param(a, at + 1), cx, old, ok;
     LLVMTypeRef vt = LLVMTypeOf(des);
     exp = LLVMBuildLoad2(a->b, vt, ep, "");
     cx = LLVMBuildAtomicCmpXchg(a->b, p, exp, des, LLVMAtomicOrderingSequentiallyConsistent,
@@ -1216,7 +1252,7 @@ static int air_atomic(struct air_fn *a) {
     return -1;
   }
 
-  v = air_param(a, 1);
+  v = air_param(a, at);
   r = LLVMBuildAtomicRMW(a->b, bop, p, v, LLVMAtomicOrderingSequentiallyConsistent, 0);
   return air_return(a, LLVMGetTypeKind(a->retty) == LLVMVoidTypeKind ? NULL : r);
 }
@@ -1368,9 +1404,6 @@ int air_lower(LLVMModuleRef mod, LLVMValueRef fn, const char *name, unsigned *fl
     return -2;
   a.op = a.call.name;
 
-  // lod queries have no CPU runtime
-  if (!strncmp(a.op, "calculate_", 10))
-    return -2;
   lower = ir_is_math(a.call.op) ? air_math : lowerings[a.call.op];
   // the caller logs the name as having no runtime
   if (!lower)

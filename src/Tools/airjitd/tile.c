@@ -99,7 +99,7 @@ static int bind_resources(struct pd_tile_run *t, uint8_t *base, uint32_t bsize) 
       p = base + r->buf[loc].off;
       break;
     case PK_TEXTURE:
-      if (loc >= PD_DRAW_TEXS || !t->texs[loc].data) {
+      if (loc + si->pcount[i] > PD_DRAW_TEXS || (si->pcount[i] < 2 && !t->texs[loc].data)) {
         logmsg("AIRJITD: tile texture %u not bound", loc);
         pd_note("tile texture %u", loc);
         return PD_ERR_TEXTURE;
@@ -107,7 +107,9 @@ static int bind_resources(struct pd_tile_run *t, uint8_t *base, uint32_t bsize) 
       p = &t->texs[loc];
       break;
     case PK_SAMPLER:
-      p = &t->samp[loc < 16 ? loc : 0];
+      if (loc + si->pcount[i] > 16)
+        return PD_ERR_BAD_FUNCTION;
+      p = &t->samp[loc];
       break;
     case PK_TG_MEM:
       // every worker has its own: filled in by run_tiles

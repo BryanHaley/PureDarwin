@@ -829,7 +829,7 @@ extern "C" int pd_vk_enabled(void) __attribute__((weak_import));
   return NO;
 }
 - (BOOL)supportsPullModelInterpolation {
-  return NO;
+  return YES;
 }
 - (BOOL)supportsQueryTextureLOD {
   return NO;

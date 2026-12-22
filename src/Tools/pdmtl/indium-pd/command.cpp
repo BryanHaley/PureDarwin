@@ -841,7 +841,7 @@ namespace IndiumPD {
 				}
 			}
 
-			// colour attachment 0 is the target, 1-3 ride in rt[]
+			// colour attachment 0 is the target, the others ride in rt[] and rtHigh[]
 			auto &c = _pass.colorAttachments;
 			for (size_t i = 0; i < c.size() && i < PD_DRAW_RTS; i++) {
 				auto t = asTexture(c[i].texture);
@@ -854,8 +854,8 @@ namespace IndiumPD {
 					r.targetOff = d.off, r.tw = d.w, r.th = d.h, r.tbpr = d.bpr, r.tfmt = d.fmt;
 					r.blend = _pipeline->blend(0);
 				} else {
-					r.rt[i] = d;
-					r.rtBlend[i] = _pipeline->blend(i);
+					(i < 4 ? r.rt[i] : r.ext.rtHigh[i - 4]) = d;
+					(i < 4 ? r.rtBlend[i] : r.ext.rtBlendHigh[i - 4]) = _pipeline->blend(i);
 				}
 			}
 			// without attachment 0 the pass's size is the draw's

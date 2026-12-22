@@ -225,6 +225,11 @@ uint32_t spv_t_float(struct spv *s) {
   return spv_intern(s, SpvOpTypeFloat, w, 1, 0);
 }
 
+uint32_t spv_t_double(struct spv *s) {
+  uint32_t w[1] = { 64 };
+  return spv_intern(s, SpvOpTypeFloat, w, 1, 0);
+}
+
 uint32_t spv_t_vec(struct spv *s, uint32_t elem, unsigned n) {
   uint32_t w[2] = { elem, n };
   return n == 1 ? elem : spv_intern(s, SpvOpTypeVector, w, 2, 0);

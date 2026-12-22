@@ -59,6 +59,7 @@ struct Line {
 struct Entry {
   Function *fn;
   std::string stage, name, patch;
+  bool early = false;
   Line ret;
   std::vector<Line> outs, params;
 };
@@ -181,6 +182,8 @@ static std::vector<Entry> read_entries(Module &m) {
         e.stage = ln.f[1], e.name = ln.f[2];
       else if (k == 'A')
         e.patch = ln.f[1];
+      else if (k == 'Z')
+        e.early = true;
       else if (k == 'R')
         e.ret = ln;
       else if (k == 'O')
@@ -273,8 +276,13 @@ static MDNode *output_md(LLVMContext &c, const std::string &stage, const std::ve
   else if (has(a, "clip_distance"))
     md.s("air.clip_distance").s("air.clip_distance_array_size").i(lt[0] == '[' ? (unsigned)atoi(lt.c_str() + 1) : 1);
   else if (has(a, "color", &x)) {
+    std::string second = "0";
     auto args = split(attr_arg(x), ',');
-    md.s("air.render_target").i((unsigned)atoi(args[0].c_str())).i(args.size() > 1 ? (unsigned)atoi(args[1].c_str()) : 0);
+    if (args.size() > 1)
+      second = args[1];
+    else if (has(a, "index", &x))
+      second = attr_arg(x);
+    md.s("air.render_target").i((unsigned)atoi(args[0].c_str())).i((unsigned)atoi(second.c_str()));
   } else if (has(a, "depth", &x))
     md.s("air.depth").s("air.depth_qualifier").s("air." + attr_arg(x));
   else if (has(a, "stencil"))
@@ -298,8 +306,13 @@ static unsigned handle_count(const Line &p) {
 
 // a builtin value's AIR kind: the attribute name with air. in front, fragment positions interpolated
 static void builtin_md(Md &md, const std::string &stage, const std::vector<std::string> &a) {
-  std::string n = a.empty() ? "?" : attr_name(a[0]);
+  std::string n = a.empty() ? "?" : attr_name(a[0]), x;
 
+  // the pixel's colour before this fragment
+  if (n == "color" && has(a, "color", &x)) {
+    md.s("air.render_target").i((unsigned)atoi(attr_arg(x).c_str()));
+    return;
+  }
   // a fragment's covered samples, which its sample_mask output has the plain name of
   md.s(n == "sample_mask" ? "air.sample_mask_in" : "air." + n);
   if (n == "position" && stage == "fragment")
@@ -620,6 +633,8 @@ static Function *build_entry(Module &m, Entry &e) {
     pm.s("air.patch").s(a[0]).s("air.patch_control_point").i(a.size() > 1 ? (unsigned)atoi(a[1].c_str()) : 0);
     entry.push_back(pm.get());
   }
+  if (e.early)
+    entry.push_back(MDNode::get(c, { MDString::get(c, "early_fragment_tests") }));
   list->addOperand(MDNode::get(c, entry));
   return g;
 }
@@ -738,7 +753,8 @@ static unsigned resolve_casts(Module &m, bool loads) {
     if (!cexprs.empty())
       convertUsersOfConstantsToInstructions(cexprs);
 
-    std::vector<AddrSpaceCastInst *> casts;
+    // weak: moving one cast's users can erase another
+    std::vector<WeakVH> casts;
     for (Function &f : m) {
       for (Instruction &in : instructions(f)) {
         if (auto *ac = dyn_cast<AddrSpaceCastInst>(&in))
@@ -768,8 +784,9 @@ static unsigned resolve_casts(Module &m, bool loads) {
       }
     }
 
-    for (AddrSpaceCastInst *ac : casts) {
-      if (ac->getSrcAddressSpace() == AS_GENERIC)
+    for (WeakVH &h : casts) {
+      auto *ac = dyn_cast_or_null<AddrSpaceCastInst>(static_cast<Value *>(h));
+      if (!ac || ac->getSrcAddressSpace() == AS_GENERIC)
         continue;
       if (move_users(ac, ac->getPointerOperand())) {
         ac->eraseFromParent();

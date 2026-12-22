@@ -2,11 +2,14 @@
 // Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
 
 #include "texture.h"
+#include "astc.h"
 
 #include "airjitd.h"
 #include "runtime.h"
 
+#include <float.h>
 #include <math.h>
+#include <pthread.h>
 #include <string.h>
 
 float pd_clamp(float x, float lo, float hi) {
@@ -43,6 +46,10 @@ unsigned tex_bpp(unsigned fmt) {
     [PD_FMT_RG8I] = 2,      [PD_FMT_RGBA8I] = 4,    [PD_FMT_R16I] = 2,     [PD_FMT_RG16I] = 4,
     [PD_FMT_RGBA16I] = 8,   [PD_FMT_R32I] = 4,      [PD_FMT_RG32I] = 8,    [PD_FMT_RGBA32I] = 16,
     [PD_FMT_ASTC_4X4] = 16, [PD_FMT_ASTC_4X4_SRGB] = 16, [PD_FMT_X32_S8] = 8,
+    [PD_FMT_R8S] = 1,       [PD_FMT_RG8S] = 2,      [PD_FMT_RGBA8S] = 4,   [PD_FMT_R16S] = 2,
+    [PD_FMT_RG16S] = 4,     [PD_FMT_RGBA16S] = 8,   [PD_FMT_RG11B10F] = 4, [PD_FMT_RGB9E5] = 4,
+    [PD_FMT_B5G6R5] = 2,    [PD_FMT_A1BGR5] = 2,    [PD_FMT_ABGR4] = 2,    [PD_FMT_BGR5A1] = 2,
+    [PD_FMT_RGB10A2UI] = 4, [PD_FMT_R8_SRGB] = 1,   [PD_FMT_RG8_SRGB] = 2,
   };
 
   return fmt < PD_FMT_COUNT ? bpp[fmt] : 4;
@@ -131,6 +138,121 @@ static void store_1010102(uint8_t *px, int bgr, const float in[4]) {
   uint32_t v = to_uint(pd_clamp(r, 0, 1) * 1023, 1023) | to_uint(pd_clamp(in[1], 0, 1) * 1023, 1023) << 10 |
                to_uint(pd_clamp(b, 0, 1) * 1023, 1023) << 20 | to_uint(pd_clamp(in[3], 0, 1) * 3, 3) << 30;
 
+  memcpy(px, &v, 4);
+}
+
+// lanes of n-byte signed integers, scaled to [-1,1]
+static void load_snorm(const uint8_t *px, unsigned lanes, unsigned n, float out[4]) {
+  unsigned c;
+
+  out[0] = out[1] = out[2] = 0, out[3] = 1;
+  for (c = 0; c < lanes; c++) {
+    int16_t h = (int8_t)px[c];
+
+    if (n == 2)
+      memcpy(&h, px + c * 2, 2);
+    out[c] = pd_clamp((float)h / (n == 1 ? 127 : 32767), -1, 1);
+  }
+}
+
+static void store_snorm(uint8_t *px, unsigned lanes, unsigned n, const float in[4]) {
+  unsigned c;
+
+  for (c = 0; c < lanes; c++) {
+    int16_t h = (int16_t)lrintf(pd_clamp(in[c], -1, 1) * (n == 1 ? 127 : 32767));
+
+    if (n == 1)
+      px[c] = (uint8_t)h;
+    else
+      memcpy(px + c * 2, &h, 2);
+  }
+}
+
+// where red, green, blue and alpha sit in a packed unorm pixel: the lowest bit and how many
+static const uint8_t packed_bits[][4][2] = {
+  [PD_FMT_B5G6R5 - PD_FMT_B5G6R5] = { { 11, 5 }, { 5, 6 }, { 0, 5 }, { 0, 0 } },
+  [PD_FMT_A1BGR5 - PD_FMT_B5G6R5] = { { 11, 5 }, { 6, 5 }, { 1, 5 }, { 0, 1 } },
+  [PD_FMT_ABGR4 - PD_FMT_B5G6R5] = { { 12, 4 }, { 8, 4 }, { 4, 4 }, { 0, 4 } },
+  [PD_FMT_BGR5A1 - PD_FMT_B5G6R5] = { { 10, 5 }, { 5, 5 }, { 0, 5 }, { 15, 1 } },
+};
+
+static void load_packed(unsigned fmt, const uint8_t *px, float out[4]) {
+  const uint8_t(*b)[2] = packed_bits[fmt - PD_FMT_B5G6R5];
+  uint16_t v;
+  unsigned c;
+
+  memcpy(&v, px, 2);
+  for (c = 0; c < 4; c++) {
+    unsigned max = (1u << b[c][1]) - 1;
+
+    out[c] = max ? (float)(v >> b[c][0] & max) / (float)max : 1;
+  }
+}
+
+static void store_packed(unsigned fmt, uint8_t *px, const float in[4]) {
+  const uint8_t(*b)[2] = packed_bits[fmt - PD_FMT_B5G6R5];
+  uint16_t v = 0;
+  unsigned c;
+
+  for (c = 0; c < 4; c++) {
+    unsigned max = (1u << b[c][1]) - 1;
+
+    v |= (uint16_t)(to_uint(pd_clamp(in[c], 0, 1) * (float)max, max) << b[c][0]);
+  }
+  memcpy(px, &v, 2);
+}
+
+static void load_rg11b10(const uint8_t *px, float out[4]) {
+  uint32_t v;
+
+  memcpy(&v, px, 4);
+  // the same exponent as a half, with a shorter mantissa and no sign
+  out[0] = half_to_float((uint16_t)((v & 0x7ff) << 4)), out[1] = half_to_float((uint16_t)((v >> 11 & 0x7ff) << 4));
+  out[2] = half_to_float((uint16_t)((v >> 22) << 5)), out[3] = 1;
+}
+
+static void store_rg11b10(uint8_t *px, const float in[4]) {
+  uint32_t h[3], v;
+  unsigned c;
+
+  for (c = 0; c < 3; c++) {
+    h[c] = in[c] > 0 ? float_to_half(in[c]) : 0;
+  }
+  v = h[0] >> 4 | h[1] >> 4 << 11 | h[2] >> 5 << 22;
+  memcpy(px, &v, 4);
+}
+
+static void load_rgb9e5(const uint8_t *px, float out[4]) {
+  uint32_t v;
+  unsigned c;
+
+  memcpy(&v, px, 4);
+  for (c = 0; c < 3; c++) {
+    out[c] = ldexpf((float)(v >> (9 * c) & 0x1ff), (int)(v >> 27) - 15 - 9);
+  }
+  out[3] = 1;
+}
+
+static void store_rgb9e5(uint8_t *px, const float in[4]) {
+  float c[3], max = 0;
+  uint32_t v = 0;
+  unsigned i;
+  int e = 0;
+
+  for (i = 0; i < 3; i++) {
+    c[i] = in[i] > 0 ? fminf(in[i], 65408) : 0;
+    max = fmaxf(max, c[i]);
+  }
+  if (max > 0) {
+    frexpf(max, &e);
+    e = e < -15 ? -15 : e;
+    if (lrintf(ldexpf(max, 9 - e)) == 512)
+      e++;
+    for (i = 0; i < 3; i++) {
+      v |= (uint32_t)lrintf(ldexpf(c[i], 9 - e)) << (9 * i);
+    }
+    v |= (uint32_t)(e + 15) << 27;
+  }
   memcpy(px, &v, 4);
 }
 
@@ -273,6 +395,31 @@ void pd_texel_load(unsigned fmt, const uint8_t *px, float out[4]) {
   case PD_FMT_X32_S8:
     out[0] = px[4], out[1] = out[2] = 0, out[3] = 1;
     break;
+  case PD_FMT_R8S: case PD_FMT_RG8S: case PD_FMT_RGBA8S:
+    load_snorm(px, tex_bpp(fmt), 1, out);
+    break;
+  case PD_FMT_R16S: case PD_FMT_RG16S: case PD_FMT_RGBA16S:
+    load_snorm(px, tex_bpp(fmt) / 2, 2, out);
+    break;
+  case PD_FMT_RG11B10F:
+    load_rg11b10(px, out);
+    break;
+  case PD_FMT_RGB9E5:
+    load_rgb9e5(px, out);
+    break;
+  case PD_FMT_B5G6R5: case PD_FMT_A1BGR5: case PD_FMT_ABGR4: case PD_FMT_BGR5A1:
+    load_packed(fmt, px, out);
+    break;
+  case PD_FMT_RGB10A2UI:
+    load_1010102(px, 0, out);
+    for (c = 0; c < 4; c++) {
+      out[c] = rintf(out[c] * (c == 3 ? 3 : 1023));
+    }
+    break;
+  case PD_FMT_R8_SRGB: case PD_FMT_RG8_SRGB:
+    load_lanes(px, tex_bpp(fmt), 1, 255, out);
+    out[0] = srgb_to_linear(out[0]), out[1] = srgb_to_linear(out[1]);
+    break;
   case PD_FMT_STENCIL8:
     out[0] = px[0], out[1] = out[2] = 0, out[3] = 1;
     break;
@@ -399,6 +546,31 @@ void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]) {
   case PD_FMT_STENCIL8:
     px[0] = (uint8_t)pd_clamp(in[0], 0, 255);
     break;
+  case PD_FMT_R8S: case PD_FMT_RG8S: case PD_FMT_RGBA8S:
+    store_snorm(px, tex_bpp(fmt), 1, in);
+    break;
+  case PD_FMT_R16S: case PD_FMT_RG16S: case PD_FMT_RGBA16S:
+    store_snorm(px, tex_bpp(fmt) / 2, 2, in);
+    break;
+  case PD_FMT_RG11B10F:
+    store_rg11b10(px, in);
+    break;
+  case PD_FMT_RGB9E5:
+    store_rgb9e5(px, in);
+    break;
+  case PD_FMT_B5G6R5: case PD_FMT_A1BGR5: case PD_FMT_ABGR4: case PD_FMT_BGR5A1:
+    store_packed(fmt, px, in);
+    break;
+  case PD_FMT_RGB10A2UI:
+    for (c = 0; c < 4; c++) {
+      s[c] = in[c] / (c == 3 ? 3 : 1023);
+    }
+    store_1010102(px, 0, s);
+    break;
+  case PD_FMT_R8_SRGB: case PD_FMT_RG8_SRGB:
+    s[0] = linear_to_srgb(in[0]), s[1] = linear_to_srgb(in[1]), s[2] = s[3] = 0;
+    store_lanes(px, tex_bpp(fmt), 1, 255, s);
+    break;
   default:
     memcpy(s, in, sizeof(s));
     if (fmt == PD_FMT_BGRA8_SRGB) {
@@ -416,7 +588,8 @@ void pd_texel_store(unsigned fmt, uint8_t *px, const float in[4]) {
 
 // integer formats take no blending
 int pd_fmt_is_int(unsigned fmt) {
-  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || (fmt >= PD_FMT_R8UI && fmt <= PD_FMT_RGBA32I) || fmt == PD_FMT_STENCIL8 || fmt == PD_FMT_X32_S8;
+  return (fmt >= PD_FMT_RG16UI && fmt <= PD_FMT_RGBA8UI) || (fmt >= PD_FMT_R8UI && fmt <= PD_FMT_RGBA32I) || fmt == PD_FMT_STENCIL8 || fmt == PD_FMT_X32_S8 ||
+         fmt == PD_FMT_RGB10A2UI;
 }
 
 int pd_fmt_is_compressed(unsigned fmt) {
@@ -424,6 +597,8 @@ int pd_fmt_is_compressed(unsigned fmt) {
 }
 
 int pd_fmt_cpu_decodes(unsigned fmt) {
+  if (fmt == PD_FMT_ASTC_4X4 || fmt == PD_FMT_ASTC_4X4_SRGB)
+    return 1;
   return fmt >= PD_FMT_BC1 && fmt <= PD_FMT_BC5_SNORM;
 }
 
@@ -472,11 +647,26 @@ static float bc_channel(const uint8_t *b, unsigned i, int snorm) {
   return ((6 - s) * e0 + (s - 1) * e1) / 5;
 }
 
-// texel (x, y) of a BC1-BC5 texture with bpr bytes per row of blocks
+static void astc_texel(const uint8_t *b, unsigned i, int srgb, float *out) {
+  static __thread struct {
+    uint8_t block[16], px[16][4], srgb, set;
+  } last;
+
+  if (!last.set || last.srgb != srgb || memcmp(last.block, b, 16)) {
+    memcpy(last.block, b, 16);
+    pd_astc_block(b, srgb, last.px);
+    last.srgb = (uint8_t)srgb, last.set = 1;
+  }
+  for (unsigned c = 0; c < 4; c++) {
+    out[c] = last.px[i][c] / 255.0f;
+  }
+}
+
+// texel (x, y) of a BC1-BC5 or ASTC texture with bpr bytes per row of blocks
 void pd_bc_texel(unsigned fmt, const uint8_t *data, uint32_t bpr, uint32_t x, uint32_t y, float out[4]) {
   const uint8_t *b = data + (uint64_t)(y / 4) * bpr + (uint64_t)(x / 4) * tex_bpp(fmt);
   unsigned i = (y % 4) * 4 + x % 4;
-  int srgb = fmt == PD_FMT_BC1_SRGB || fmt == PD_FMT_BC2_SRGB || fmt == PD_FMT_BC3_SRGB;
+  int srgb = fmt == PD_FMT_BC1_SRGB || fmt == PD_FMT_BC2_SRGB || fmt == PD_FMT_BC3_SRGB || fmt == PD_FMT_ASTC_4X4_SRGB;
 
   switch (fmt) {
   case PD_FMT_BC1:
@@ -501,6 +691,10 @@ void pd_bc_texel(unsigned fmt, const uint8_t *data, uint32_t bpr, uint32_t x, ui
   case PD_FMT_BC5_SNORM:
     out[0] = bc_channel(b, i, fmt == PD_FMT_BC5_SNORM), out[1] = bc_channel(b + 8, i, fmt == PD_FMT_BC5_SNORM);
     out[2] = 0, out[3] = 1;
+    break;
+  case PD_FMT_ASTC_4X4:
+  case PD_FMT_ASTC_4X4_SRGB:
+    astc_texel(b, i, srgb, out);
     break;
   default:
     out[0] = out[1] = out[2] = 0, out[3] = 1;
@@ -603,9 +797,42 @@ void pd_tex_bind_layout(struct PDTex *t, uint8_t *base, const struct PDDrawTex *
 #define PD_SAMP_ADDR_S(f) (((f) >> 8) & 0xf)
 #define PD_SAMP_ADDR_T(f) (((f) >> 12) & 0xf)
 
-enum { PD_ADDR_CLAMP_EDGE = 0, PD_ADDR_REPEAT = 2, PD_ADDR_MIRROR_REPEAT = 3, PD_ADDR_CLAMP_ZERO = 4 };
+enum { PD_ADDR_CLAMP_EDGE = 0, PD_ADDR_MIRROR_EDGE = 1, PD_ADDR_REPEAT = 2, PD_ADDR_MIRROR_REPEAT = 3,
+       PD_ADDR_CLAMP_ZERO = 4, PD_ADDR_BORDER = 5 };
 
-// a texel index through an address mode: -1 when it falls outside a clamp-to-zero edge
+static struct pd_samp_extra samp_extra[256] = { { 0, 1, 0, FLT_MAX } };
+static unsigned nsamp_extra = 1;
+
+uint32_t pd_samp_extra_bits(const struct pd_samp_extra *e) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  unsigned i;
+
+  pthread_mutex_lock(&lock);
+  for (i = 0; i < nsamp_extra && memcmp(&samp_extra[i], e, sizeof(*e)); i++) {
+  }
+  if (i == PD_ARRAY_LEN(samp_extra)) {
+    logmsg("AIRJITD: too many sampler states, one loses its border colour and lod clamps");
+    i = 0;
+  } else if (i == nsamp_extra) {
+    samp_extra[nsamp_extra++] = *e;
+  }
+  pthread_mutex_unlock(&lock);
+  return PD_SAMP_EXTRA_BITS(i);
+}
+
+const struct pd_samp_extra *pd_samp_extra_of(uint32_t flags) {
+  unsigned i = PD_SAMP_EXTRA(flags);
+
+  return &samp_extra[i < nsamp_extra ? i : 0];
+}
+
+// what a texel past the edge reads as
+static void border_texel(uint32_t border, float *out) {
+  out[0] = out[1] = out[2] = border == 2 ? 1 : 0;
+  out[3] = border ? 1 : 0;
+}
+
+// a texel index through an address mode: -1 when it falls outside an edge with a border
 static int addr_texel(int i, int n, unsigned mode) {
   switch (mode) {
   case PD_ADDR_REPEAT:
@@ -621,18 +848,22 @@ static int addr_texel(int i, int n, unsigned mode) {
     return i < n ? i : p - 1 - i;
   }
   case PD_ADDR_CLAMP_ZERO:
+  case PD_ADDR_BORDER:
     return i < 0 || i >= n ? -1 : i;
+  case PD_ADDR_MIRROR_EDGE:
+    i = i < 0 ? -1 - i : i;
+    return i >= n ? n - 1 : i;
   default:
     return i < 0 ? 0 : i >= n ? n - 1 : i;
   }
 }
 
-static void fetch_texel(const struct PDTex *t, int x, int y, unsigned ms, unsigned mt, float *out) {
+static void fetch_texel(const struct PDTex *t, int x, int y, unsigned ms, unsigned mt, uint32_t border, float *out) {
   x = addr_texel(x, (int)t->w, ms);
   y = addr_texel(y, (int)t->h, mt);
 
   if (x < 0 || y < 0) {
-    out[0] = out[1] = out[2] = out[3] = 0;
+    border_texel(ms == PD_ADDR_BORDER || mt == PD_ADDR_BORDER ? border : 0, out);
     return;
   }
 
@@ -711,7 +942,7 @@ void pd_sample_ex(const struct PDTex *t, const struct PDSampler *smp, float u, f
 
   // nearest: the texel the coordinate falls in
   if (fl && !(fl & PD_SAMP_LINEAR)) {
-    fetch_texel(t, (int)(fx < 0 ? fx - 1 : fx), (int)(fy < 0 ? fy - 1 : fy), ms, mt, out);
+    fetch_texel(t, (int)(fx < 0 ? fx - 1 : fx), (int)(fy < 0 ? fy - 1 : fy), ms, mt, pd_samp_extra_of(fl)->border, out);
     return;
   }
 
@@ -733,7 +964,7 @@ void pd_sample_ex(const struct PDTex *t, const struct PDSampler *smp, float u, f
     }
   } else {
     for (k = 0; k < 4; k++) {
-      fetch_texel(t, x0 + (int)(k & 1), y0 + (int)(k >> 1), ms, mt, p[k]);
+      fetch_texel(t, x0 + (int)(k & 1), y0 + (int)(k >> 1), ms, mt, pd_samp_extra_of(fl)->border, p[k]);
     }
   }
 
@@ -869,7 +1100,7 @@ static const uint8_t *tex_at(const struct PDTex *t, unsigned k, unsigned s, uint
   *bpr = k ? t->level[k].bpr : t->bpr;
   p = t->data + (k ? t->level[k].off : 0);
   if (t->type == PD_TEXTYPE_3D)
-    return s < lvl_dim(t->depth, k) ? p + (uint64_t)s * *bpr * *h : 0;
+    return s < lvl_dim(t->depth, k) ? p + (uint64_t)s * *bpr * (pd_fmt_is_compressed(t->fmt) ? (*h + 3) / 4 : *h) : 0;
   return s < (t->slices ? t->slices : 1) ? p + (uint64_t)s * t->sliceBytes : 0;
 }
 
@@ -898,6 +1129,7 @@ static void cube_wrap(const struct PDTex *t, unsigned k, int *x, int *y, unsigne
 struct texel_op {
   unsigned compare, bits;
   float ref;
+  uint32_t border;
 };
 
 static int compare_depth(unsigned func, float ref, float d) {
@@ -918,7 +1150,7 @@ static void apply_op(const struct texel_op *op, float *out) {
     out[0] = out[1] = out[2] = out[3] = compare_depth(op->compare - 1, op->ref, out[0]) ? 1 : 0;
 }
 
-// one texel of level k through the address modes m (s, t, r), zeros outside a clamp-to-zero edge
+// one texel of level k through the address modes m (s, t, r)
 static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, unsigned slice, const unsigned *m,
                      const struct texel_op *op, float *out) {
   uint32_t w, h, bpr, u[4];
@@ -935,8 +1167,18 @@ static void texel_at(const struct PDTex *t, unsigned k, int x, int y, int z, uns
   x = p ? addr_texel(x, (int)w, m[0]) : -1;
   y = p ? addr_texel(y, (int)h, m[1]) : -1;
   if (x < 0 || y < 0) {
-    out[0] = out[1] = out[2] = out[3] = 0;
+    border_texel(p || t->type == PD_TEXTYPE_3D ? op->border : 0, out);
+    if (op->bits) {
+      for (unsigned c = 0; c < 4; c++) {
+        u[c] = (uint32_t)out[c];
+      }
+      memcpy(out, u, sizeof(u));
+    }
     apply_op(op, out);
+    return;
+  }
+  if (pd_fmt_is_compressed(t->fmt)) {
+    pd_bc_texel(t->fmt, p, bpr, (uint32_t)x, (uint32_t)y, out);
     return;
   }
   p += (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt);
@@ -1059,6 +1301,49 @@ static float footprint_lod(const struct PDTex *t, const float *dx, const float *
   return r > 0 ? 0.5f * log2f(r) : -64;
 }
 
+static void derivs(const float *c, unsigned n, float *dx, float *dy) {
+  for (unsigned i = 0; i < n; i++) {
+    dx[i] = pd_deriv(PD_DERIV_DX, c[i]);
+    dy[i] = pd_deriv(PD_DERIV_DY, c[i]);
+  }
+}
+
+// the level of detail at c with n lanes of derivatives, uv its place on a cube's face
+static float coord_lod(const struct PDTex *t, const float *c, int cube, int face, const float *uv, float *dx, float *dy, unsigned n) {
+  if (cube) {
+    float p[3], q[3], u1, v1, u2, v2;
+
+    for (unsigned i = 0; i < 3; i++) {
+      p[i] = c[i] + dx[i], q[i] = c[i] + dy[i];
+    }
+    cube_uv(p, face, &u1, &v1);
+    cube_uv(q, face, &u2, &v2);
+    dx[0] = u1 - uv[0], dx[1] = v1 - uv[1], dy[0] = u2 - uv[0], dy[1] = v2 - uv[1];
+    n = 2;
+  }
+  return footprint_lod(t, dx, dy, n);
+}
+
+// calculate_unclamped_lod and calculate_clamped_lod
+float pd_tex_lod(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t clamped) {
+  uint32_t fl = smp && smp->magic == PD_SAMPLER_MAGIC ? smp->flags : 0;
+  const struct pd_samp_extra *ex = pd_samp_extra_of(fl);
+  float dx[3] = { 0 }, dy[3] = { 0 }, uv[2] = { 0 }, l;
+  int cube = t && (t->type == PD_TEXTYPE_CUBE || t->type == PD_TEXTYPE_CUBE_ARRAY), face = 0;
+  unsigned n = cube || (t && t->type == PD_TEXTYPE_3D) ? 3 : 2;
+
+  derivs(c, n, dx, dy);
+  if (!t || !t->data || !t->type)
+    return 0;
+  if (cube)
+    face = (int)cube_uv(c, -1, &uv[0], &uv[1]);
+  l = coord_lod(t, c, cube, face, uv, dx, dy, n);
+  if (!clamped)
+    return l;
+  l = pd_clamp(pd_clamp(l, ex->lodMin, ex->lodMax), 0, (float)(tex_nlevels(t) - 1));
+  return !PD_SAMP_MIP(fl) ? 0 : PD_SAMP_MIP(fl) == 1 ? floorf(l + 0.5f) : l;
+}
+
 static void sample_full(const struct PDTex *t, const struct PDSampler *smp, const float *c, uint32_t slice, const int32_t *o,
                     uint32_t mode, float lod, const float *g, float ref, float *out) {
   static const int32_t zo[3];
@@ -1070,8 +1355,12 @@ static void sample_full(const struct PDTex *t, const struct PDSampler *smp, cons
   struct texel_op op = { 0, mode & PD_LOD_INT, ref };
   struct PDTex flat;
 
+  const struct pd_samp_extra *ex = pd_samp_extra_of(fl);
+
   if (!o)
     o = zo;
+  if (((fl >> 8 & 15) == PD_ADDR_BORDER) || ((fl >> 12 & 15) == PD_ADDR_BORDER) || ((fl >> 16 & 15) == PD_ADDR_BORDER))
+    op.border = ex->border;
   if (mode & PD_LOD_COMPARE)
     op.compare = fl && PD_SAMP_COMPARE(fl) ? PD_SAMP_COMPARE(fl) : 4;
   if (mode & PD_LOD_3D_COMPAT) {
@@ -1119,24 +1408,12 @@ static void sample_full(const struct PDTex *t, const struct PDSampler *smp, cons
         dx[i] = g[i], dy[i] = g[3 + i];
       }
     } else if (lod_on) {
-      for (i = 0; i < nc; i++) {
-        dx[i] = pd_deriv(PD_DERIV_DX, c[i]);
-        dy[i] = pd_deriv(PD_DERIV_DY, c[i]);
-      }
+      derivs(c, nc, dx, dy);
     }
-    if (cube) {
-      float p[3], q[3], u1, v1, u2, v2;
-
-      for (i = 0; i < 3; i++) {
-        p[i] = c[i] + dx[i], q[i] = c[i] + dy[i];
-      }
-      cube_uv(p, face, &u1, &v1);
-      cube_uv(q, face, &u2, &v2);
-      dx[0] = u1 - uvw[0], dx[1] = v1 - uvw[1], dy[0] = u2 - uvw[0], dy[1] = v2 - uvw[1];
-      nc = 2;
-    }
-    l = footprint_lod(t, dx, dy, nc) + (mode == PD_LOD_BIAS ? lod : 0);
+    l = coord_lod(t, c, cube, face, uvw, dx, dy, nc) + (mode == PD_LOD_BIAS ? lod : 0);
   }
+
+  l = pd_clamp(l, ex->lodMin, ex->lodMax);
 
   // magnifying takes the mag filter, minifying the min filter, unknown samplers are linear
   linear = !op.bits && (!fl || (l > 0 ? (fl & 1) : (fl & 4)));
@@ -1210,7 +1487,10 @@ void pd_read_tex_l(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, ui
     out[0] = out[1] = out[2] = out[3] = 0;
     return;
   }
-  pd_texel_load(t->fmt, p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt), out);
+  if (pd_fmt_is_compressed(t->fmt))
+    pd_bc_texel(t->fmt, p, bpr, x, y, out);
+  else
+    pd_texel_load(t->fmt, p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt), out);
   swizzle(t, 0, out);
 }
 
@@ -1221,6 +1501,19 @@ void pd_write_tex_l(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, u
   if (!p || x >= w || y >= h || pd_is_dry())
     return;
   pd_texel_store(t->fmt, (uint8_t *)p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt), in);
+}
+
+void *pd_tex_word(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s) {
+  // outside the texture
+  static __thread uint32_t none[2];
+  uint32_t w, h, bpr;
+  const uint8_t *p = tex_at(t, 0, s, &w, &h, &bpr);
+
+  if (!p || x >= w || y >= h || pd_is_dry()) {
+    none[0] = none[1] = 0;
+    return none;
+  }
+  return (uint8_t *)p + (uint64_t)y * bpr + (uint64_t)x * tex_bpp(t->fmt);
 }
 
 void pd_read_tex_lu(const struct PDTex *t, uint32_t x, uint32_t y, uint32_t s, uint32_t lod, uint32_t *out) {

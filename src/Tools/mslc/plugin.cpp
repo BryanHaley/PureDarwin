@@ -41,7 +41,8 @@ const char *const msl_names[] = {
   "thread_index_in_simdgroup", "simdgroup_index_in_threadgroup", "threads_per_simdgroup",
   "simdgroups_per_threadgroup", "thread_index_in_quadgroup", "quadgroup_index_in_threadgroup",
   "patch", "patch_id", "position_in_patch", "grid_size", "grid_origin",
-  "render_target_array_index", "viewport_array_index", "raster_order_group", "function_constant", "id",
+  "render_target_array_index", "viewport_array_index", "raster_order_group", "function_constant", "id", "index",
+  "early_fragment_tests",
   "msl_vertex", "msl_fragment", "msl_kernel", "msl_constant", "msl_threadgroup",
 };
 
@@ -340,11 +341,23 @@ struct Desc {
     llvm::raw_string_ostream os(m);
     std::string n = f->getNameAsString();
 
-    mc->mangleCanonicalTypeName(ctx.removeAddrSpaceQualType(f->getType().getUnqualifiedType()), os);
+    mc->mangleCanonicalTypeName(ctx.removeAddrSpaceQualType(interpolated(f->getType(), nullptr).getUnqualifiedType()), os);
     os.flush();
     if (!m.compare(0, 4, "_ZTS"))
       m = m.substr(4);
     return std::to_string(n.size()) + n + m;
+  }
+
+  // metal::interpolant<T, P> is a T, interpolated P's way at the pixel's centre
+  QualType interpolated(QualType t, std::string *attr) {
+    auto *sd = dyn_cast_or_null<ClassTemplateSpecializationDecl>(t->getAsCXXRecordDecl());
+
+    if (!sd || sd->getName() != "interpolant" || sd->getTemplateArgs().size() != 2)
+      return t;
+    auto *p = sd->getTemplateArgs()[1].getAsType()->getAsCXXRecordDecl();
+    if (attr)
+      *attr += std::string(attr->empty() ? "" : ",") + "center_" + (p ? p->getNameAsString() : "perspective");
+    return sd->getTemplateArgs()[0].getAsType();
   }
 
   void fields(const RecordDecl *rd, char tag) {
@@ -352,8 +365,8 @@ struct Desc {
 
     for (const FieldDecl *f : rd->fields()) {
       uint64_t off = l.getFieldOffset(f->getFieldIndex()) / 8;
-      QualType ft = f->getType();
       std::string a = join_attrs(f);
+      QualType ft = interpolated(f->getType(), &a);
 
       if (tag == 'S' || tag == 'T') {
         // buffer struct info: offset, element size, array length, type, name, and for an argument buffer
@@ -483,6 +496,8 @@ struct Desc {
     // [[patch(quad, 4)]]
     if (has_attr(fd, "patch", &patch))
       out += "A|" + patch + "\n";
+    if (has_attr(fd, "early_fragment_tests"))
+      out += "Z\n";
     if (rt->isVoidType()) {
       out += "R|void\n";
     } else if (const RecordDecl *rd = rt->getAsRecordDecl()) {

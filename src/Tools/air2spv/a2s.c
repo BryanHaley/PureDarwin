@@ -489,6 +489,8 @@ static void finish(struct a2s *a, uint32_t **words, size_t *nwords) {
       if (a->outs[i].builtin == SpvBuiltInFragDepth)
         spv_op(&a->s.modes, SpvOpExecutionMode, 2, fid, SpvExecutionModeDepthReplacing);
     }
+    if (a->early)
+      spv_op(&a->s.modes, SpvOpExecutionMode, 2, fid, SpvExecutionModeEarlyFragmentTests);
   }
   if (kernel)
     spv_op(&a->s.modes, SpvOpExecutionMode, 5, fid, SpvExecutionModeLocalSize, 1, 1, 1);

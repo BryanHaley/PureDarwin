@@ -69,6 +69,18 @@ static int air_math(struct a2s *a, struct call *c, enum ir_op op) {
     args[k] = arg(a, c, k);
   }
 
+  if (op == IR_FMA && a->opt->float64 && a2s_bits(c->rt) == 32 && !(LLVMGetFastMathFlags(c->in) & LLVMFastMathAllowReassoc)) {
+    uint32_t dt = spv_t_vec(&a->s, spv_t_double(&a->s), a2s_lanes(c->rt));
+
+    spv_cap(&a->s, SpvCapabilityFloat64);
+    for (k = 0; k < 3; k++) {
+      args[k] = a2s_op1(a, SpvOpFConvert, dt, args[k]);
+    }
+    r = a2s_op2(a, SpvOpFAdd, dt, a2s_op2(a, SpvOpFMul, dt, args[0], args[1]), args[2]);
+    done(a, c, a2s_op1(a, SpvOpFConvert, ty, r));
+    return 1;
+  }
+
   switch (math[op]) {
   case M_SATURATE:
     args[1] = a2s_fconst(a, c->rt, 0), args[2] = a2s_fconst(a, c->rt, 1);
@@ -645,6 +657,16 @@ static int air_tex_size(struct a2s *a, struct call *c) {
   unsigned comps, pick;
 
   // get_num_samples(), the draw's: multisampled ones run on the CPU
+  if (!strcmp(c->op, "get_frag_rhw")) {
+    uint32_t ft = spv_t_float(&a->s), vt = spv_t_vec(&a->s, ft, 4);
+    r = a2s_op1(a, SpvOpLoad, vt, a2s_input_var(a, vt, SpvBuiltInFragCoord, -1));
+    a2s_set(a, c->in, a2s_op(a, SpvOpCompositeExtract, ft, (uint32_t[]){ r, 3 }, 2));
+    return 1;
+  }
+  if (!strncmp(c->op, "get_frag_centroid", 17)) {
+    a2s_set(a, c->in, a2s_fconst(a, c->rt, 0.5f));
+    return 1;
+  }
   if (!c->n) {
     a2s_set(a, c->in, spv_c_u32(&a->s, 1));
     return 1;
@@ -1269,6 +1291,8 @@ static uint32_t stage_lanes(struct a2s *a, struct call *c, unsigned op, unsigned
     spv_cap(&a->s, SpvCapabilityGroupNonUniformShuffle);
     if (op == L_XOR)
       w[2] = a2s_op2(a, SpvOpBitwiseXor, ut, subgroup_lane(a), larg);
+    // a lane the subgroup doesn't have is undefined in Metal too, but may not read past it
+    w[2] = a2s_op2(a, SpvOpUMod, ut, w[2], a2s_op1(a, SpvOpLoad, ut, a2s_input_var(a, ut, SpvBuiltInSubgroupSize, -1)));
     return a2s_op(a, SpvOpGroupNonUniformShuffle, ty, w, 3);
   case L_UP: case L_DOWN:
     spv_cap(&a->s, SpvCapabilityGroupNonUniformShuffleRelative);

@@ -143,7 +143,7 @@ static int bind_resources(struct pd_dispatch *c, uint8_t *base) {
       p = base + b->off;
       break;
     case PK_TEXTURE:
-      if (loc >= PD_DRAW_TEXS || !c->texs[loc].data) {
+      if (loc + si->pcount[i] > PD_DRAW_TEXS || (si->pcount[i] < 2 && !c->texs[loc].data)) {
         logmsg("AIRJITD: compute texture %u not bound", loc);
         pd_note("texture %u", loc);
         return PD_ERR_TEXTURE;
@@ -151,7 +151,9 @@ static int bind_resources(struct pd_dispatch *c, uint8_t *base) {
       p = &c->texs[loc];
       break;
     case PK_SAMPLER:
-      p = &c->samp[loc < 16 ? loc : 0];
+      if (loc + si->pcount[i] > 16)
+        return PD_ERR_BAD_FUNCTION;
+      p = &c->samp[loc];
       break;
     case PK_TG_MEM:
       // every worker has its own: filled in by tg_slots

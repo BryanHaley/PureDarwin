@@ -105,18 +105,8 @@ static os_unfair_lock liveContextsLock=OS_UNFAIR_LOCK_INIT;
 }
 
 -(void)dealloc {
-   os_unfair_lock_lock(&liveContextsLock);
-   for(int i=0;i<MAX_LIVE_CONTEXTS;i++)
-    if(liveContexts[i]==self)
-     liveContexts[i]=nil;
-   os_unfair_lock_unlock(&liveContextsLock);
-   [_timer invalidate];
-   [_timer release];
+   [self invalidate];
    [_deleteTextureIds release];
-   [_renderer release];
-   // layers outlive their window's context, the tree must not keep pointing at it
-   [_layer _contextWillGoAway:self];
-   [_layer release];
    [super dealloc];
 }
 
@@ -169,6 +159,20 @@ static os_unfair_lock liveContextsLock=OS_UNFAIR_LOCK_INIT;
     if(liveContexts[i]==self)
      liveContexts[i]=nil;
    os_unfair_lock_unlock(&liveContextsLock);
+   [_timer invalidate];
+   [_timer release];
+   _timer=nil;
+   [_renderer release];
+   _renderer=nil;
+   // layers outlive their window's context, the tree must not keep pointing at it
+   [_layer _contextWillGoAway:self];
+   [_layer release];
+   _layer=nil;
+   // freed here: a queued redisplay block keeps this object until the main queue runs
+   CGLReleaseContext(_glContext);
+   _glContext=NULL;
+   CGLReleasePixelFormat(_pixelFormat);
+   _pixelFormat=NULL;
 }
 
 -(void)assignTextureIdsToLayerTree:(CALayer *)layer {

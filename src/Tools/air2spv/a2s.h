@@ -120,6 +120,8 @@ struct a2s {
     uint32_t bi, var;
   } builtins[16];
   int nbuiltins;
+  // [[early_fragment_tests]]
+  int early;
   // kernels using quads: the local and global position and quad lane in quad-major thread order
   uint32_t qlocal, qglobal, qlane, quad_mem;
   // kernels: the physical workgroup size and the logical (Metal) group position, group, groups, index

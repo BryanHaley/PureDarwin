@@ -93,6 +93,23 @@ stdenv.mkDerivation {
     strip ${timeSrc} | sed -e '40s|.*|%m/%d/%y|' -e '41s|.*|%a %b %e %H:%M:%S %Y|' -e '44s|.*|%a %b %e %H:%M:%S %Z %Y|' \
       > $l/C.UTF-8/LC_TIME
 
+    # German, for programs that check they read numbers the same under a decimal comma
+    mkdir -p $l/de_DE.UTF-8/LC_MESSAGES
+    ln -s ../UTF-8/LC_CTYPE $l/de_DE.UTF-8/LC_CTYPE
+    ln -s ../en_US.UTF-8/LC_COLLATE $l/de_DE.UTF-8/LC_COLLATE
+    printf ',\n.\n3;3\n' > $l/de_DE.UTF-8/LC_NUMERIC
+    printf 'EUR \n€\n,\n.\n3;3\n\n-\n2\n2\n0\n1\n0\n1\n1\n1\n' > $l/de_DE.UTF-8/LC_MONETARY
+    printf '^[jJyY]\n^[nN]\nja\nnein\n' > $l/de_DE.UTF-8/LC_MESSAGES/LC_MESSAGES
+    {
+      printf '%s\n' Jan. Feb. März Apr. Mai Juni Juli Aug. Sep. Okt. Nov. Dez.
+      printf '%s\n' Januar Februar März April Mai Juni Juli August September Oktober November Dezember
+      printf '%s\n' So. Mo. Di. Mi. Do. Fr. Sa. Sonntag Montag Dienstag Mittwoch Donnerstag Freitag Samstag
+      printf '%s\n' '%H:%M:%S' '%d.%m.%Y' '%a %e %b %X %Y' "" "" '%a %e %b %Y %X %Z'
+      printf '%s\n' Januar Februar März April Mai Juni Juli August September Oktober November Dezember
+      printf '%s\n' dm ""
+    } > $l/de_DE.UTF-8/LC_TIME
+    ln -s de_DE.UTF-8 $l/de_DE
+
     # the system-wide language and region, CFLocale and bundle lookup read them from the global domain
     # macOS hosts refuse install from /dev/stdin as a file replaced mid-copy
     mkdir -p $out/Library/Preferences

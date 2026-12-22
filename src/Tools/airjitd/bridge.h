@@ -18,7 +18,7 @@
 #define PD_METAL_BUFS 32
 #define PD_DRAW_HIGH_BUFS (PD_METAL_BUFS - PD_DRAW_BUFS)
 #define PD_DRAW_TEXS 16
-#define PD_DRAW_RTS 4
+#define PD_DRAW_RTS 8
 #define PD_DRAW_VIEWPORTS 16
 #define PD_CS_BUFS 31
 // the slot mslc's functions read generated inputs from: a tessellated vertex's position in its patch and patch id,
@@ -149,7 +149,7 @@ struct PDDrawExt {
   // slots 16 through 30 follow the original extension without moving the kernel's fields
   struct PDDrawBuffer vbufHigh[PD_DRAW_HIGH_BUFS], fbufHigh[PD_DRAW_HIGH_BUFS];
   // samples per pixel, 0 or 1 for one. Sample s of colour attachment k is s * sampleBytes[k] after its first one, and
-  // the depth attachment's is sampleBytes[4]
+  // the depth attachment's is sampleBytes[PD_DRAW_RTS]
   uint32_t samples, alpha, sampleBytes[PD_DRAW_RTS + 1];
   // layered passes: how many layers, 0 or 1 for one, and each attachment's distance between them
   uint32_t layers, layerBytes[PD_DRAW_RTS + 1];
@@ -162,6 +162,9 @@ struct PDDrawExt {
   // a stencil attachment in a texture of its own, w 0 when depth holds the stencil too
   struct PDDrawTex stencilTex;
   uint32_t stencilSampleBytes, stencilLayerBytes;
+  // colour attachments 4-7 and their blend states, as rt[] and rtBlend[]
+  struct PDDrawTex rtHigh[PD_DRAW_RTS - 4];
+  uint32_t rtBlendHigh[PD_DRAW_RTS - 4];
 };
 #define PD_ALPHA_COVERAGE 1u
 #define PD_ALPHA_ONE 2u
@@ -220,6 +223,21 @@ static inline int pd_draw_ext_full(const struct PDDrawExt *x) {
   return x && x->size == sizeof(*x);
 }
 
+// colour attachment k, 1 to 7, and its blend state. A null texture when absent
+static inline const struct PDDrawTex *pd_draw_rt(const struct PDDrawRequest *r, unsigned k) {
+  const struct PDDrawTex *t = k < 4 ? &r->rt[k] : k < PD_DRAW_RTS && pd_draw_ext_full(pd_draw_ext(r)) ? &r->ext.rtHigh[k - 4] : 0;
+  return t && t->w ? t : 0;
+}
+
+static inline uint32_t pd_draw_rt_blend(const struct PDDrawRequest *r, unsigned k) {
+  return k < 4 ? r->rtBlend[k] : r->ext.rtBlendHigh[k - 4];
+}
+
+// attachments past the first four, which only the CPU path draws to
+static inline int pd_draw_many_rts(const struct PDDrawRequest *r) {
+  return pd_draw_rt(r, 4) || pd_draw_rt(r, 5) || pd_draw_rt(r, 6) || pd_draw_rt(r, 7);
+}
+
 static inline unsigned pd_draw_samples(const struct PDDrawExt *x) {
   return pd_draw_ext_full(x) && x->samples > 1 ? x->samples : 1;
 }
@@ -246,6 +264,9 @@ static inline const struct PDDrawBuffer *pd_compute_buffer(const struct PDDrawBu
 // + 1 in bits 20-23. The kext's sel 257 type 3 word has not shown where Apple keeps these
 #define PD_SAMP_MIP(f) (((f) >> 4) & 3)
 #define PD_SAMP_COMPARE(f) (((f) >> 20) & 15)
+// the rest of a sampler's state, as a number pd_samp_extra() gives (texture.c) in bits 6-7 and 24-29, 0 for the usual
+#define PD_SAMP_EXTRA(f) (((f) >> 6 & 3) | ((f) >> 22 & 0xfc))
+#define PD_SAMP_EXTRA_BITS(i) (((i) & 3u) << 6 | ((i) & 0xfcu) << 22)
 
 // a tile dispatch (dispatchThreadsPerTile) at PD_BRIDGE_REQ: tpt threads run on every 32x32 tile of
 // the pass, and their implicit imageblock is the pass's colour attachments rt[0..3] (w 0 when absent)

@@ -1160,6 +1160,19 @@ static uint32_t cast(struct a2s *a, LLVMValueRef in, LLVMOpcode op) {
   }
 }
 
+// 64-bit integers are their low 32 bits here, SPIR-V leaves a shift past those undefined: none of them is left
+static uint32_t wide_shift(struct a2s *a, LLVMValueRef in, uint32_t r, uint32_t by) {
+  LLVMTypeRef t = LLVMTypeOf(in);
+  LLVMValueRef amount = LLVMGetOperand(in, 1);
+  uint32_t ut = spv_t_uint(&a->s);
+
+  if (a2s_bits(t) != 64 || a2s_lanes(t) != 1 || (LLVMIsAConstantInt(amount) && LLVMConstIntGetZExtValue(amount) < 32))
+    return r;
+  if (LLVMGetInstructionOpcode(in) == LLVMLShr && !LLVMIsAZExtInst(LLVMGetOperand(in, 0)))
+    a2s_fail(a, "high bits of a 64 bit integer");
+  return a2s_op(a, SpvOpSelect, ut, (uint32_t[]){ a2s_op2(a, SpvOpULessThan, spv_t_bool(&a->s), by, spv_c_u32(&a->s, 32)), r, spv_c_u32(&a->s, 0) }, 3);
+}
+
 static uint32_t binop(struct a2s *a, LLVMValueRef in, LLVMOpcode op) {
   LLVMTypeRef t = LLVMTypeOf(in);
   uint32_t x = a2s_value(a, LLVMGetOperand(in, 0)), y = a2s_value(a, LLVMGetOperand(in, 1));
@@ -1184,8 +1197,8 @@ static uint32_t binop(struct a2s *a, LLVMValueRef in, LLVMOpcode op) {
   case LLVMAdd: return a2s_mask(a, t, a2s_op2(a, SpvOpIAdd, ty, x, y));
   case LLVMSub: return a2s_mask(a, t, a2s_op2(a, SpvOpISub, ty, x, y));
   case LLVMMul: return a2s_mask(a, t, a2s_op2(a, SpvOpIMul, ty, x, y));
-  case LLVMShl: return a2s_mask(a, t, a2s_op2(a, SpvOpShiftLeftLogical, ty, x, y));
-  case LLVMLShr: return a2s_op2(a, SpvOpShiftRightLogical, ty, x, y);
+  case LLVMShl: return wide_shift(a, in, a2s_mask(a, t, a2s_op2(a, SpvOpShiftLeftLogical, ty, x, y)), y);
+  case LLVMLShr: return wide_shift(a, in, a2s_op2(a, SpvOpShiftRightLogical, ty, x, y), y);
   case LLVMAShr: return a2s_mask(a, t, a2s_op2(a, SpvOpShiftRightArithmetic, ty, a2s_sext(a, t, x), y));
   case LLVMAnd: return a2s_op2(a, SpvOpBitwiseAnd, ty, x, y);
   case LLVMOr: return a2s_op2(a, SpvOpBitwiseOr, ty, x, y);

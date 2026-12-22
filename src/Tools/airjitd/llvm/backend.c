@@ -18,6 +18,7 @@
 
 #include "../airjitd.h"
 #include "../backend.h"
+#include "../texture.h"
 #include "air.h"
 #include "cache.h"
 
@@ -346,6 +347,9 @@ static void param_layout(struct StageInfo *si, LLVMValueRef fn) {
     if (LLVMGetTypeKind(pt) == LLVMVectorTypeKind) {
       cnt = LLVMGetVectorSize(pt);
       pt = LLVMGetElementType(pt);
+    } else if (LLVMGetTypeKind(pt) == LLVMArrayTypeKind) {
+      cnt = (unsigned)LLVMGetArrayLength2(pt);
+      pt = LLVMGetElementType(pt);
     }
 
     si->pcount[i] = cnt;
@@ -416,7 +420,8 @@ static void mark_targets(struct StageInfo *si, LLVMValueRef outputs) {
         break;
       }
       if (j + 1 < nf && sv && !strcmp(sv, "air.render_target") && md_uint(f[j + 1], &v)) {
-        si->elemRT[o] = v;
+        unsigned second = 0;
+        si->elemRT[o] = j + 2 < nf && md_uint(f[j + 2], &second) && second ? PD_RT_SRC1 : v;
         break;
       }
     }
@@ -489,6 +494,14 @@ static void bind_params(struct StageInfo *si, LLVMModuleRef mod, LLVMValueRef fn
       if (k == PD_STAGE_FRAGMENT)
         mark_targets(si, ops[1]);
 
+      for (d = 3; d < no && k == PD_STAGE_FRAGMENT; d++) {
+        LLVMValueRef f[4];
+        const char *sv = md_ops(ops[d], f, 4) == 1 ? md_string(f[0]) : 0;
+
+        if (sv && !strcmp(sv, "early_fragment_tests"))
+          si->early = 1;
+      }
+
       na = md_ops(ops[2], args, 64);
       for (d = 0; d < na; d++) {
         bind_param(si, args[d], (int)k);
@@ -499,6 +512,9 @@ static void bind_params(struct StageInfo *si, LLVMModuleRef mod, LLVMValueRef fn
 
   for (i = 0; i < si->nparams; i++) {
     logv("AIRJITD:   param %u kind %u location %u", i, si->pkind[i], si->ploc[i]);
+    // what the code never touches may stay unbound
+    if ((si->pkind[i] == PK_BUFFER || si->pkind[i] == PK_TEXTURE) && !LLVMGetFirstUse(LLVMGetParam(fn, i)))
+      si->pkind[i] = PK_NONE;
     if (si->pkind[i] == PK_DEST)
       si->readsDest = 1;
     if (si->pkind[i] == PK_DEST || si->pkind[i] == PK_SAMPLE_ID || (si->pkind[i] == PK_STAGE_IN && si->pat[i] == PD_AT_SAMPLE))
@@ -549,6 +565,22 @@ static unsigned define_air(LLVMModuleRef mod) {
   return flags;
 }
 
+// an array of textures or samplers from a slot holding the first one's address
+static LLVMValueRef handle_array(LLVMBuilderRef b, LLVMTypeRef at, LLVMValueRef slot, int samplers) {
+  LLVMTypeRef et = LLVMGetElementType(at), ptr = LLVMTypeOf(slot), i8 = LLVMInt8TypeInContext(LLVMGetTypeContext(at));
+  LLVMValueRef first = LLVMBuildLoad2(b, ptr, slot, ""), v = LLVMGetUndef(at);
+  size_t size = samplers ? sizeof(struct PDSampler) : sizeof(struct PDTex);
+  unsigned i, n = (unsigned)LLVMGetArrayLength2(at);
+
+  for (i = 0; i < n; i++) {
+    LLVMValueRef off = LLVMConstInt(LLVMInt64TypeInContext(LLVMGetTypeContext(at)), i * size, 0);
+    LLVMValueRef p = LLVMBuildInBoundsGEP2(b, i8, first, &off, 1, "");
+
+    v = LLVMBuildInsertValue(b, v, LLVMBuildAddrSpaceCast(b, p, et, ""), i, "");
+  }
+  return v;
+}
+
 // void pd_wrap(ptr args, ptr out) { *out = fn(load slot 0, load slot 1, ...) }, a struct result element by
 // element at unpack_result's packed offsets: a whole store would pad float3 members to 16 bytes
 static void build_wrapper(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef fn, unsigned np, const struct StageInfo *si) {
@@ -564,7 +596,10 @@ static void build_wrapper(LLVMContextRef ctx, LLVMModuleRef mod, LLVMValueRef fn
   for (i = 0; i < np; i++) {
     LLVMValueRef idx = LLVMConstInt(i64, (unsigned long long)i * PD_ARG_SLOT, 0);
     LLVMValueRef slot = LLVMBuildInBoundsGEP2(b, i8, LLVMGetParam(wrap, 0), &idx, 1, "");
-    args[i] = LLVMBuildLoad2(b, LLVMTypeOf(LLVMGetParam(fn, i)), slot, "");
+    if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetParam(fn, i))) == LLVMArrayTypeKind)
+      args[i] = handle_array(b, LLVMTypeOf(LLVMGetParam(fn, i)), slot, si->pkind[i] == PK_SAMPLER);
+    else
+      args[i] = LLVMBuildLoad2(b, LLVMTypeOf(LLVMGetParam(fn, i)), slot, "");
   }
 
   call = LLVMBuildCall2(b, fnty, fn, args, np, "");
@@ -625,6 +660,17 @@ static int loads_pointers(LLVMModuleRef mod) {
   return 0;
 }
 
+static int writes_textures(LLVMModuleRef mod) {
+  for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+    size_t n;
+    const char *name = LLVMGetValueName2(f, &n);
+
+    if (!strncmp(name, "air.write_texture", 17) || (!strncmp(name, "air.atomic", 10) && strstr(name, "texture")))
+      return 1;
+  }
+  return 0;
+}
+
 static void run_pass(LLVMModuleRef mod, const char *pass) {
   LLVMPassBuilderOptionsRef o = LLVMCreatePassBuilderOptions();
   LLVMErrorRef err = LLVMRunPasses(mod, pass, 0, o);
@@ -676,16 +722,10 @@ static int llvm_compile_stage(uint32_t id, const struct pd_metallib *lib, struct
   if ((rc = result_layout(si, LLVMGetReturnType(LLVMGlobalGetValueType(fn)))))
     return rc;
 
-  // arrays of textures or samplers run only on Vulkan
-  for (unsigned i = 0; i < si->nparams; i++) {
-    if (LLVMGetTypeKind(LLVMTypeOf(LLVMGetParam(fn, i))) == LLVMArrayTypeKind) {
-      logmsg("AIRJITD: '%s' takes an array of textures or samplers, the cpu path has none", lib->entry);
-      return PD_ERR_BAD_FUNCTION;
-    }
-  }
   param_layout(si, fn);
   bind_params(si, mod, fn);
   drop_others(mod, fn);
+  si->writesTextures = writes_textures(mod);
   air_const_samplers(mod);
   flags = define_air(mod);
   si->usesDeriv = (flags & AIR_USES_DERIV) != 0;

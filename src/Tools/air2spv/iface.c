@@ -51,7 +51,17 @@ static int entry_node(struct a2s *a, LLVMValueRef *ops) {
       continue;
     LLVMGetNamedMetadataOperands(a->mod, entry_lists[k], eps);
     for (unsigned e = 0; e < n; e++) {
-      if (md_ops(eps[e], ops, 8) >= 3 && ops[0] == a->fn) {
+      int no = md_ops(eps[e], ops, 8);
+
+      if (no >= 3 && ops[0] == a->fn) {
+        // what follows the arguments: {"early_fragment_tests"}
+        for (int d = 3; d < no && k == 1; d++) {
+          LLVMValueRef f[4];
+          char buf[32];
+
+          if (md_ops(ops[d], f, 4) == 1 && md_str(f[0], buf, sizeof(buf)) && !strcmp(buf, "early_fragment_tests"))
+            a->early = 1;
+        }
         free(eps);
         return (int)k;
       }
@@ -614,9 +624,12 @@ static void kernel_builtin(struct a2s *a, LLVMValueRef p, const char *kind) {
 static int stage_lanes(struct a2s *a, LLVMValueRef p, const char *kind) {
   uint32_t ut = spv_t_uint(&a->s), v;
 
+  // simdgroups are 32 wide everywhere, Vulkan's smaller subgroups are ones with fewer active lanes
   if (!strcmp(kind, "air.threads_per_simdgroup")) {
-    v = a2s_input_var(a, ut, SpvBuiltInSubgroupSize, -1);
-  } else if (!strcmp(kind, "air.thread_index_in_simdgroup") || !strcmp(kind, "air.thread_index_in_quadgroup")) {
+    a2s_set(a, p, builtin_param(a, LLVMTypeOf(p), spv_c_u32(&a->s, 32), 1));
+    return 1;
+  }
+  if (!strcmp(kind, "air.thread_index_in_simdgroup") || !strcmp(kind, "air.thread_index_in_quadgroup")) {
     v = a2s_input_var(a, ut, SpvBuiltInSubgroupLocalInvocationId, -1);
   } else {
     return 0;

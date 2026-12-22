@@ -5,6 +5,7 @@
 #define VK_NO_PROTOTYPES
 #include "vk.h"
 #include "../select.h"
+#include "../texture.h"
 
 #include <math.h>
 #include <dlfcn.h>
@@ -174,7 +175,7 @@ static struct {
   // lines by the diamond exit rule (VK_KHR_line_rasterization bresenhamLines), as Metal draws them
   uint32_t bresenham;
   // cube arrays, depth clamp and its bias clamp, base vertex and instance in shaders
-  uint32_t cube_array, depth_clamp, bias_clamp, draw_params;
+  uint32_t cube_array, depth_clamp, bias_clamp, draw_params, float64, dual_src, fill_lines;
   // discard as a demote (the 1.3 feature), without it shaders discard with OpKill
   uint32_t demote;
   // pipeline creation flags of the 1.3 feature: Venus creates a pipeline synchronously when one is set, so a
@@ -1005,6 +1006,7 @@ static int vk_init(void) {
   vkGetPhysicalDeviceFeatures2(phys, &f2);
   lim.bresenham = lim.bresenham && lr.bresenhamLines;
   lim.cube_array = f2.features.imageCubeArray, lim.depth_clamp = f2.features.depthClamp;
+  lim.dual_src = f2.features.dualSrcBlend, lim.fill_lines = f2.features.fillModeNonSolid;
   lim.anisotropy = f2.features.samplerAnisotropy ? p2.properties.limits.maxSamplerAnisotropy : 0;
   lim.bias_clamp = f2.features.depthBiasClamp, lim.draw_params = f11.shaderDrawParameters;
   lim.max_invocations = p2.properties.limits.maxComputeWorkGroupInvocations;
@@ -1032,7 +1034,9 @@ static int vk_init(void) {
 
     want.shaderStorageImageWriteWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat;
     want.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageReadWithoutFormat;
+    want.shaderFloat64 = lim.float64 = f2.features.shaderFloat64;
     want.independentBlend = f2.features.independentBlend;
+    want.dualSrcBlend = lim.dual_src, want.fillModeNonSolid = lim.fill_lines;
     want.sampleRateShading = f2.features.sampleRateShading;
     want.shaderStorageImageArrayDynamicIndexing = lim.dyn_image_index;
     want.shaderSampledImageArrayDynamicIndexing = f2.features.shaderSampledImageArrayDynamicIndexing;
@@ -1261,6 +1265,15 @@ static const struct {
   { VK_FORMAT_R32G32_SINT, 8, 'i' },          { VK_FORMAT_R32G32B32A32_SINT, 16, 'i' },
   // ASTC 4x4 (texture.h 55-56), block compressed as the BC formats: what MoltenVK offers on an Apple family GPU
   { VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 16, 'c' }, { VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 16, 'c' },
+  // no format for a depth texture's stencil alone
+  { VK_FORMAT_UNDEFINED, 8, 'x' },
+  { VK_FORMAT_R8_SNORM, 1, 'n' },             { VK_FORMAT_R8G8_SNORM, 2, 'n' },
+  { VK_FORMAT_R8G8B8A8_SNORM, 4, 'n' },       { VK_FORMAT_R16_SNORM, 2, 'n' },
+  { VK_FORMAT_R16G16_SNORM, 4, 'n' },         { VK_FORMAT_R16G16B16A16_SNORM, 8, 'n' },
+  { VK_FORMAT_B10G11R11_UFLOAT_PACK32, 4, 'h' }, { VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, 4, 'h' },
+  { VK_FORMAT_R5G6B5_UNORM_PACK16, 2, 'n' },  { VK_FORMAT_R5G5B5A1_UNORM_PACK16, 2, 'n' },
+  { VK_FORMAT_R4G4B4A4_UNORM_PACK16, 2, 'n' }, { VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, 'n' },
+  { VK_FORMAT_A2B10G10R10_UINT_PACK32, 4, 'u' }, { VK_FORMAT_R8_SRGB, 1, 'n' }, { VK_FORMAT_R8G8_SRGB, 2, 'n' },
 };
 // fmts[] entry of R8G8B8A8_UNORM
 #define FMT_RGBA8 4
@@ -1956,9 +1969,11 @@ static struct img new_img_l(uint8_t *base, uint32_t bsize, const struct PDDrawTe
   if (l)
     r.l = *l;
   format_props(r.f, &fp);
-  // block compressed formats need the device's textureCompressionBC
-  if (fmts[t->fmt].kind == 'c' && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+  // the block compressed formats need textureCompressionBC, some packed ones are optional
+  if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
     decline("format %u not sampled by this device", t->fmt);
+  if (attachment && !(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+    decline("format %u not drawn to by this device", t->fmt);
   ci.imageType = dim3 || depth > 1 || view == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, ci.format = r.f;
   ci.extent.width = t->w, ci.extent.height = t->h, ci.extent.depth = depth;
   ci.mipLevels = levels, ci.arrayLayers = layers, ci.samples = VK_SAMPLE_COUNT_1_BIT, ci.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -3353,6 +3368,13 @@ static void flush_impl(int wait, const char *why) {
   job_mark = arena_mark();
 }
 
+// the bridge has r's bytes again. A hash of what was uploaded says nothing about them now
+static void res_caught_up(struct resident *r) {
+  if (r->kind == RES_BUF && !r->managed && !r->watched && !r->chunk_gens)
+    r->stale = 1;
+  res_set_gpu_newer(r, 0);
+}
+
 // what the GPU wrote into r, back into the bridge (the batch must have run)
 static void res_readback(struct resident *r) {
   // the bytes go back into the bridge: never past its end
@@ -3387,7 +3409,7 @@ static void res_readback(struct resident *r) {
     read_imgs(res_base, &im, 1);
   }
   direct = 0;
-  res_set_gpu_newer(r, 0);
+  res_caught_up(r);
 }
 
 // every buffer the GPU wrote, read back with one submission per group of staging pieces
@@ -3406,7 +3428,7 @@ static void readback_group(VkCommandBuffer cb, struct readback_piece *piece, uns
     from_map(res_base + piece[k].r->off + piece[k].at, piece[k].st.map, piece[k].len);
     pd_vk_last.down_bytes += piece[k].len;
     if (piece[k].at + piece[k].len >= piece[k].r->size)
-      res_set_gpu_newer(piece[k].r, 0);
+      res_caught_up(piece[k].r);
   }
 }
 
@@ -4068,6 +4090,8 @@ done:
 // are copied into the batch to keep the table from churning
 // where res_buffer's bytes start in the buffer it returned, and how many: a small buffer is a piece of a shared one
 static VkDeviceSize res_boff, res_brange;
+// shaders load bytes as part of their word
+#define WORDS(n) (((VkDeviceSize)(n) + 3) & ~(VkDeviceSize)3)
 
 static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int writes, struct resident **out) {
   int fresh;
@@ -4085,7 +4109,7 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
         (off != s->off || size != s->size)) {
       slot_stats.inside++;
       s->used = ++use_clock;
-      res_boff = off - s->off, res_brange = size ? size : VK_WHOLE_SIZE;
+      res_boff = off - s->off, res_brange = size ? WORDS(size) : VK_WHOLE_SIZE;
       if (out)
         *out = writes ? s : 0;
       return s->b;
@@ -4128,7 +4152,7 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
     if (same && dirty < 0 && cached->watch.watch_seen)
       watch_disable("small-buffer page scan failed");
     if (same && dirty == 0) {
-      res_boff = cached->boff, res_brange = size;
+      res_boff = cached->boff, res_brange = WORDS(size);
       small_buffer_reuse_hits++, small_buffer_reuse_bytes += size;
       if (out)
         *out = 0;
@@ -4140,15 +4164,15 @@ static VkBuffer res_buffer(uint8_t *base, uint32_t off, uint32_t size, int write
     if (same && cached->map &&
         (by_pages ? cached->gen && pagemod_newest(off, size) <= cached->gen : !cached->gen && now_hash == cached->hash)) {
       small_buffer_track(cached, off, size);
-      res_boff = cached->boff, res_brange = size;
+      res_boff = cached->boff, res_brange = WORDS(size);
       small_buffer_reuse_hits++, small_buffer_reuse_bytes += size;
       if (out)
         *out = 0;
       return cached->b;
     }
-    staged = stage_take(size ? size : 16, 2, &b);
+    staged = stage_take(size ? WORDS(size) : 16, 2, &b);
     if (staged) {
-      res_boff = b.off, res_brange = size ? size : 16;
+      res_boff = b.off, res_brange = size ? WORDS(size) : 16;
     } else {
       b = new_buf_mem(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                       VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, 0);
@@ -4560,8 +4584,13 @@ static VkSampler keep_sampler(VkSamplerCreateInfo *ci) {
   return s;
 }
 
+// MTLSamplerBorderColor's order
+static const VkBorderColor border_colors[4] = { VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                                VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
+
 static VkSampler bound_sampler(uint32_t flags, int compare) {
   VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+  const struct pd_samp_extra *e = pd_samp_extra_of(flags);
 
   // unknown state (0): linear and clamped like the CPU path
   if (!flags)
@@ -4574,9 +4603,14 @@ static VkSampler bound_sampler(uint32_t flags, int compare) {
   // a max lod of 0.25 with nearest levels keeps level 0 and lets the lod pick the filter
   if (PD_SAMP_MIP(flags)) {
     ci.mipmapMode = PD_SAMP_MIP(flags) == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    ci.maxLod = VK_LOD_CLAMP_NONE;
+    ci.minLod = e->lodMin, ci.maxLod = e->lodMax < VK_LOD_CLAMP_NONE ? e->lodMax : VK_LOD_CLAMP_NONE;
   } else if (flags & 0x40000000u) {
     ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, ci.maxLod = 0.25f;
+  }
+  ci.borderColor = border_colors[e->border & 3];
+  if (e->anisotropy > 1 && lim.anisotropy > 1) {
+    ci.anisotropyEnable = VK_TRUE;
+    ci.maxAnisotropy = e->anisotropy < lim.anisotropy ? (float)e->anisotropy : lim.anisotropy;
   }
   // MTLCompareFunction and VkCompareOp share their order. Unknown: less-or-equal
   if (compare) {
@@ -4590,28 +4624,19 @@ static int sampler_pixel(uint32_t flags) {
   return flags ? !(flags & 0x80000000u) : unknown_pixel;
 }
 
-static float half_to_float(uint16_t h) {
-  int e = (h >> 10) & 31, m = h & 1023;
-  float v = e ? ldexpf((float)(m | 1024), e - 25) : ldexpf((float)m, -24);
-
-  return h & 0x8000 ? -v : v;
-}
-
 // a constexpr sampler from its whole AIR state: the flags word's filters and addressing, plus the border colour,
 // anisotropy, lod clamp and compare function only the state carries
 static VkSampler const_sampler(uint64_t state, int compare) {
   uint32_t flags = a2s_sampler_flags(state);
   struct a2s_sampler_desc d;
   VkSamplerCreateInfo ci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-  static const VkBorderColor border[4] = { VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
-                                           VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
 
   a2s_sampler_state(state, &d);
   ci.magFilter = d.mag ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
   ci.minFilter = d.min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
   ci.addressModeU = addr_mode((flags >> 8) & 15), ci.addressModeV = addr_mode((flags >> 12) & 15);
   ci.addressModeW = addr_mode((flags >> 16) & 15);
-  ci.borderColor = border[d.border];
+  ci.borderColor = border_colors[d.border];
   ci.minLod = half_to_float(d.lod_min);
   ci.maxLod = d.lod_max == 0x7bff ? VK_LOD_CLAMP_NONE : half_to_float(d.lod_max);
   if (d.mip) {
@@ -4768,7 +4793,7 @@ static uint64_t function_hash(const uint8_t *mtl, uint32_t size) {
 
 static struct shader *translate_pinned(const uint8_t *mtl, uint32_t size, uint32_t set, uint32_t pcb,
                                        const struct a2s_pin *pins, unsigned npins) {
-  struct a2s_options o = { 1, set, pcb, 0, !lim.quad_compute, 0, !lim.dyn_image_index, !lim.demote, pins, npins };
+  struct a2s_options o = { 1, set, pcb, 0, !lim.quad_compute, 0, !lim.dyn_image_index, !lim.demote, lim.float64, pins, npins };
   uint64_t t0 = now_us();
   uint64_t key = function_hash(mtl, size) ^ ((uint64_t)set << 56 | (uint64_t)pcb << 40);
   struct pin_plan *plan = 0;
@@ -6184,9 +6209,12 @@ static VkBlendFactor blend_factor(unsigned f) {
     VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_DST_COLOR,
     VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
     VK_BLEND_FACTOR_SRC_ALPHA_SATURATE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
-    VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+    VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, VK_BLEND_FACTOR_SRC1_COLOR,
+    VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR, VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA,
   };
-  return f < 15 ? m[f] : VK_BLEND_FACTOR_ONE;
+  if (f > 14 && !lim.dual_src)
+    decline("dual source blending");
+  return f < 19 ? m[f] : VK_BLEND_FACTOR_ONE;
 }
 
 static VkBlendOp blend_op(unsigned o) {
@@ -6398,7 +6426,7 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
     stg[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stg[1].module = fs->mod, stg[1].pName = "main";
     stg[0].pSpecializationInfo = &vsp->info, stg[1].pSpecializationInfo = &fsp->info;
     ia.topology = q->prim < 5 ? topo[q->prim] : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    ia.primitiveRestartEnable = q->indexed && q->prim == PD_PRIM_TRIANGLE_STRIP;
+    ia.primitiveRestartEnable = q->indexed && (q->prim == PD_PRIM_TRIANGLE_STRIP || q->prim == PD_PRIM_LINE_STRIP);
     vps.viewportCount = 1, vps.scissorCount = 1;
     rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
     rs.lineWidth = 1;
@@ -6407,8 +6435,11 @@ static struct pipe *draw_pipe(struct PDDrawRequest *q, const struct PDDrawExt *x
       // the viewport's negative height keeps Metal's clockwise front faces clockwise here
       rs.cullMode = cull[x->raster & 3];
       rs.frontFace = x->raster & PD_RASTER_CCW ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-      if (x->raster & PD_RASTER_LINES)
-        decline("line fill mode");
+      if (x->raster & PD_RASTER_LINES) {
+        if (!lim.fill_lines)
+          decline("line fill mode");
+        rs.polygonMode = VK_POLYGON_MODE_LINE;
+      }
       if (x->raster & PD_RASTER_CLAMP) {
         if (!lim.depth_clamp)
           decline("depth clamp");
@@ -6558,6 +6589,8 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
     decline("layers, viewports, visibility results or alpha to coverage");
   if (pd_draw_ext_full(x) && x->stencilTex.w)
     decline("depth and stencil in two textures");
+  if (pd_draw_many_rts(q))
+    decline("more than 4 colour attachments");
   if (x && (x->raster & PD_RASTER_SET) && (x->raster & PD_RASTER_NOCOLOR) && (!x->depth.w || q->rt[1].w || q->rt[2].w || q->rt[3].w))
     decline("no colour attachment 0");
   if ((q->prim == PD_PRIM_LINES || q->prim == PD_PRIM_LINE_STRIP) && !lim.bresenham)
@@ -6740,7 +6773,7 @@ static int do_draw(void *vr, uint8_t *base, uint32_t bsize) {
   draw_rect.on = 0;
   prof.att_us += now_us() - ta;
   for (k = 0; k < fs->refl->nout; k++) {
-    struct img *a = atts[fs->refl->out[k].target];
+    struct img *a = fs->refl->out[k].target < 4 ? atts[fs->refl->out[k].target] : 0;
     // an integer output into a float attachment (or back) is undefined in Vulkan: the CPU decides
     if (a && is_integer(a->t.fmt) != (fs->refl->out[k].elem == 'u'))
       decline("attachment %u format %u against a %s output", fs->refl->out[k].target, a->t.fmt,

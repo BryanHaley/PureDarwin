@@ -141,6 +141,8 @@ struct a2s_options {
   int no_dynamic_index;
   // discard_fragment becomes OpKill in its own block, for devices without shaderDemoteToHelperInvocation
   int kill_discard;
+  // the device has 64-bit floats: a precise fma goes through them, as drivers may round the product first
+  int float64;
   // constant buffers whose contents are known for this pipeline: loads at constant offsets become those
   // bytes and the branches they decide are pruned (an uber shader shrinks to the configuration in use)
   const struct a2s_pin *pins;

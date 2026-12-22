@@ -1505,7 +1505,7 @@ int pd_gl_draw(struct PDDrawRequest *r, uint8_t *base, uint32_t size) {
     goto done;
   }
 
-  if (r->rt[1].w || r->rt[2].w || r->rt[3].w || (ext && (ext->raster & PD_RASTER_NOCOLOR))) {
+  if (pd_draw_many_rts(r) || r->rt[1].w || r->rt[2].w || r->rt[3].w || (ext && (ext->raster & PD_RASTER_NOCOLOR))) {
     decline("extended raster state is not supported yet");
     goto done;
   }
